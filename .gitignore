@@ -17,9 +17,14 @@ pnpm-debug.log*
 # Build output
 dist/
 build/
+.next/
 
 # Coverage
 coverage/
+
+# Generated files
+generated/
+*.generated.js
 
 # OS generated files
 .DS_Store
