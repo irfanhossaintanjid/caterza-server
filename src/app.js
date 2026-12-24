@@ -1,11 +1,22 @@
 import cors from "cors";
 import express from "express";
 import { env } from "./config/env.js";
+import { getAuthHandler } from "./config/auth.js";
 import catalogRouter from "./routes/catalog.js";
+import uploadsRouter from "./routes/uploads.js";
 
 const app = express();
 
-app.use(cors({ origin: env.clientUrl }));
+app.use(cors({ origin: env.clientUrl, credentials: true }));
+
+app.all("/api/auth/*splat", async (req, res, next) => {
+  try {
+    await getAuthHandler()(req, res);
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.use(express.json());
 
 app.get("/", (req, res) => {
@@ -17,6 +28,7 @@ app.get("/api/health", (req, res) => {
 });
 
 app.use("/api", catalogRouter);
+app.use("/api/uploads", uploadsRouter);
 
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found." });
@@ -29,14 +41,16 @@ app.use((error, req, res, next) => {
 
   console.error("Unhandled application error:", error);
 
-  const statusCode = Number.isInteger(error.statusCode)
+  const uploadStatus = error.code === "LIMIT_FILE_SIZE" ? 400 : undefined;
+  const statusCode = uploadStatus || (Number.isInteger(error.statusCode)
     ? error.statusCode
     : Number.isInteger(error.status)
       ? error.status
-      : 500;
+      : 500);
+  const publicErrorCodes = new Set(["IMGBB_NOT_CONFIGURED", "IMGBB_UNAVAILABLE", "IMGBB_UPLOAD_FAILED"]);
 
   res.status(statusCode).json({
-    message: statusCode >= 500 ? "Internal server error." : error.message,
+    message: statusCode >= 500 && !publicErrorCodes.has(error.code) ? "Internal server error." : error.message,
   });
 });
 

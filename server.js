@@ -1,5 +1,6 @@
 import { env } from "./src/config/env.js";
 import { closeDB, connectDB } from "./src/config/db.js";
+import { initializeAuth } from "./src/config/auth.js";
 import { initializeIndexes } from "./src/config/indexes.js";
 import app from "./src/app.js";
 
@@ -8,6 +9,7 @@ let isShuttingDown = false;
 
 async function startServer() {
   await connectDB();
+  initializeAuth();
   await initializeIndexes();
 
   httpServer = app.listen(env.port);

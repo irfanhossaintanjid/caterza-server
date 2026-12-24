@@ -37,6 +37,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 }
 
 const mongodbUri = getRequiredEnv("MONGODB_URI");
+const betterAuthSecret = getRequiredEnv("BETTER_AUTH_SECRET");
 
 if (!/^mongodb(?:\+srv)?:\/\//i.test(mongodbUri)) {
   throw new Error("MONGODB_URI must be a valid MongoDB connection string.");
@@ -49,4 +50,6 @@ export const env = Object.freeze({
   dbName: getRequiredEnv("DB_NAME"),
   clientUrl: getHttpOrigin("CLIENT_URL"),
   betterAuthUrl: getHttpOrigin("BETTER_AUTH_URL"),
+  betterAuthSecret,
+  imgbbApiKey: process.env.IMGBB_API_KEY?.trim() || "",
 });
