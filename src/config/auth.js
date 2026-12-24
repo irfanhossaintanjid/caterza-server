@@ -46,3 +46,11 @@ export function getAuthHandler() {
 
   return authHandler;
 }
+
+export function getAuth() {
+  if (!auth) {
+    throw new Error("Better Auth has not been initialized.");
+  }
+
+  return auth;
+}
