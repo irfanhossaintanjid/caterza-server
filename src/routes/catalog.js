@@ -79,6 +79,8 @@ router.get("/packages", async (req, res, next) => {
     const categoryName = typeof req.query.category === "string" ? req.query.category.trim() : "";
     const guestRange = typeof req.query.guestRange === "string" ? req.query.guestRange : "";
     const priceRange = typeof req.query.priceRange === "string" ? req.query.priceRange : "";
+    const minPrice = Number(req.query.minPrice);
+    const maxPrice = Number(req.query.maxPrice);
     const sortValue = typeof req.query.sort === "string" ? req.query.sort : "featured";
     const requestedPage = toPositiveInteger(req.query.page, 1);
     const limit = Math.min(toPositiveInteger(req.query.limit, DEFAULT_LIMIT), MAX_LIMIT);
@@ -120,7 +122,11 @@ router.get("/packages", async (req, res, next) => {
       filter.minGuests = { $gt: 75 };
     }
 
-    if (priceRange === "under1500") {
+    if (Number.isFinite(minPrice) || Number.isFinite(maxPrice)) {
+      filter.pricePerPerson = {};
+      if (Number.isFinite(minPrice) && minPrice >= 0) filter.pricePerPerson.$gte = minPrice;
+      if (Number.isFinite(maxPrice) && maxPrice >= 0) filter.pricePerPerson.$lte = maxPrice;
+    } else if (priceRange === "under1500") {
       filter.pricePerPerson = { $lt: 1500 };
     } else if (priceRange === "above1500") {
       filter.pricePerPerson = { $gte: 1500 };
