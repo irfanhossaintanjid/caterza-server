@@ -31,6 +31,24 @@ export function initializeAuth() {
           defaultValue: "customer",
           input: false,
         },
+        phone: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: true,
+        },
+        area: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: true,
+        },
+        bio: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: true,
+        },
       },
     },
   });
