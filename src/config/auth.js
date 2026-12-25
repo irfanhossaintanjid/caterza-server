@@ -17,6 +17,14 @@ export function initializeAuth() {
     baseURL: env.betterAuthUrl,
     secret: env.betterAuthSecret,
     trustedOrigins: [env.clientUrl],
+    socialProviders: env.googleClientId && env.googleClientSecret
+      ? {
+        google: {
+          clientId: env.googleClientId,
+          clientSecret: env.googleClientSecret,
+        },
+      }
+      : {},
     emailAndPassword: {
       enabled: true,
       minPasswordLength: 8,

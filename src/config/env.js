@@ -51,5 +51,7 @@ export const env = Object.freeze({
   clientUrl: getHttpOrigin("CLIENT_URL"),
   betterAuthUrl: getHttpOrigin("BETTER_AUTH_URL"),
   betterAuthSecret,
+  googleClientId: process.env.GOOGLE_CLIENT_ID?.trim() || "",
+  googleClientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || "",
   imgbbApiKey: process.env.IMGBB_API_KEY?.trim() || "",
 });
