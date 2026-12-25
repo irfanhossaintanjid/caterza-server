@@ -135,6 +135,34 @@ function serializeUser(session, role) {
   };
 }
 
+function serializeManager(managerProfile, booking) {
+  const embeddedManager = booking.manager || {};
+  const profile = managerProfile || {};
+  const businessName = profile.businessName || profile.companyName || embeddedManager.businessName || embeddedManager.companyName || "Catering business";
+
+  return {
+    name: profile.name || embeddedManager.name || businessName,
+    businessName,
+    image: profile.image || profile.logo || embeddedManager.image || embeddedManager.logo || null,
+    contactPhone: profile.contactPhone || profile.phone || embeddedManager.contactPhone || embeddedManager.phone || null,
+    contactEmail: profile.contactEmail || profile.email || embeddedManager.contactEmail || embeddedManager.email || null,
+  };
+}
+
+async function findManagerProfile(booking) {
+  const managerId = booking.managerId;
+  if (!managerId) return null;
+
+  const plainManagerId = toPlainId(managerId);
+  const managerIdentifiers = [plainManagerId];
+  if (ObjectId.isValid(plainManagerId)) managerIdentifiers.push(new ObjectId(plainManagerId));
+
+  return getCollection("managerProfiles").findOne(
+    { $or: [{ userId: { $in: managerIdentifiers } }, { _id: { $in: managerIdentifiers } }] },
+    { projection: { name: 1, businessName: 1, companyName: 1, image: 1, logo: 1, contactPhone: 1, phone: 1, contactEmail: 1, email: 1 } },
+  );
+}
+
 router.get("/dashboard", async (req, res, next) => {
   try {
     const session = await getAuth().api.getSession({ headers: req.headers });
@@ -311,6 +339,74 @@ router.get("/bookings", async (req, res, next) => {
       totalPages,
       limit,
       pagination: { totalBookings, currentPage, totalPages, limit },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/bookings/:id", async (req, res, next) => {
+  try {
+    const { session, role } = await getCustomerSession(req);
+    const bookingId = ObjectId.isValid(req.params.id) ? new ObjectId(req.params.id) : null;
+
+    if (!bookingId) {
+      return res.status(400).json({ message: "Invalid booking ID." });
+    }
+
+    const booking = await getCollection("bookings").findOne(
+      { _id: bookingId, customerId: session.user.id },
+      {
+        projection: {
+          ...bookingProjection(),
+          managerId: 1,
+          manager: 1,
+          eventType: 1,
+          occasion: 1,
+          eventCategory: 1,
+          eventLocation: 1,
+          venue: 1,
+          location: 1,
+          specialRequirements: 1,
+          notes: 1,
+          pricePerPerson: 1,
+          updatedAt: 1,
+        },
+      },
+    );
+
+    if (!booking) {
+      return res.status(404).json({ message: "Booking not found." });
+    }
+
+    const paymentStatusByBooking = await getPaymentStatusMap(getCollection("payments"), [booking]);
+    const serializedBooking = serializeBooking(booking, paymentStatusByBooking);
+    const packageSnapshot = booking.packageSnapshot || {};
+    const managerProfile = await findManagerProfile(booking);
+    const menuItems = Array.isArray(packageSnapshot.menuItems)
+      ? packageSnapshot.menuItems.map((item) => ({
+          _id: toPlainId(item._id),
+          name: item.name || "Menu item",
+          description: item.description || "",
+          category: item.category || "",
+        }))
+      : [];
+
+    return res.status(200).json({
+      data: {
+        ...serializedBooking,
+        category: packageSnapshot.category || "Uncategorized",
+        description: packageSnapshot.description || booking.packageDescription || "",
+        pricePerPerson: toAmount(booking.pricePerPerson ?? packageSnapshot.pricePerPerson),
+        menuItems,
+        eventType: booking.eventType || booking.eventCategory || booking.occasion || "Not specified",
+        eventLocation: booking.eventLocation || booking.venue || booking.location || "Not specified",
+        specialRequirements: booking.specialRequirements || booking.notes || "No special requirements added.",
+        createdAt: booking.createdAt || null,
+        updatedAt: booking.updatedAt || null,
+        manager: serializeManager(managerProfile, booking),
+      },
+      user: serializeUser(session, role),
     });
   } catch (error) {
     return next(error);
