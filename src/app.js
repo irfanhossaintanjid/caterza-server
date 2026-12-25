@@ -4,8 +4,11 @@ import { env } from "./config/env.js";
 import { getAuthHandler } from "./config/auth.js";
 import catalogRouter from "./routes/catalog.js";
 import customerDashboardRouter from "./routes/customer-dashboard.js";
+import customerBookingCreateRouter from "./routes/customer-booking-create.js";
 import customerPaymentsRouter from "./routes/customer-payments.js";
 import customerProfileRouter from "./routes/customer-profile.js";
+import customerPaymentActionsRouter from "./routes/customer-payment-actions.js";
+import customerReviewsRouter from "./routes/customer-reviews.js";
 import uploadsRouter from "./routes/uploads.js";
 
 const app = express();
@@ -32,8 +35,11 @@ app.get("/api/health", (req, res) => {
 
 app.use("/api", catalogRouter);
 app.use("/api/customer", customerDashboardRouter);
+app.use("/api/customer", customerBookingCreateRouter);
 app.use("/api/customer", customerPaymentsRouter);
 app.use("/api/customer", customerProfileRouter);
+app.use("/api/customer", customerPaymentActionsRouter);
+app.use("/api/customer", customerReviewsRouter);
 app.use("/api/uploads", uploadsRouter);
 
 app.use((req, res) => {

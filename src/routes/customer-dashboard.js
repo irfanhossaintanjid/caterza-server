@@ -45,6 +45,7 @@ function serializeBooking(booking, paymentStatusByBooking) {
     totalAmount: toAmount(booking.totalAmount),
     bookingStatus: booking.bookingStatus || "pending",
     paymentStatus: getPaymentStatus(booking, paymentStatusByBooking),
+    createdAt: booking.createdAt || null,
   };
 }
 
@@ -423,12 +424,12 @@ router.patch("/bookings/:id/cancel", async (req, res, next) => {
     }
 
     const result = await getCollection("bookings").updateOne(
-      { _id: bookingId, customerId: session.user.id, bookingStatus: { $in: ["pending", "confirmed"] } },
+      { _id: bookingId, customerId: session.user.id, bookingStatus: "pending" },
       { $set: { bookingStatus: "cancelled", updatedAt: new Date() } },
     );
 
     if (!result.matchedCount) {
-      return res.status(409).json({ message: "Only pending or confirmed bookings can be cancelled." });
+      return res.status(409).json({ message: "Only pending bookings can be cancelled." });
     }
 
     return res.status(200).json({ success: true, message: "Booking cancelled successfully." });

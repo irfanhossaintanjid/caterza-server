@@ -47,6 +47,11 @@ export const INDEX_DEFINITIONS = [
     options: { name: "bookings_event_date" },
   },
   {
+    collection: "bookings",
+    keys: { customerId: 1, idempotencyKey: 1 },
+    options: { unique: true, sparse: true, name: "bookings_customer_idempotency_unique" },
+  },
+  {
     collection: "payments",
     keys: { transactionId: 1 },
     options: { unique: true, name: "payments_transaction_id_unique" },
