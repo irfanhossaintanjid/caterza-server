@@ -7,6 +7,11 @@ import { getDB } from "../config/db.js";
 const router = express.Router();
 const BOOKING_STATUSES = new Set(["pending", "confirmed", "rejected", "cancelled", "preparation", "in_progress", "completed"]);
 const UPCOMING_STATUSES = new Set(["confirmed", "preparation", "in_progress"]);
+const PACKAGE_SORTS = {
+  default: { createdAt: -1, _id: -1 },
+  priceAsc: { pricePerPerson: 1, _id: 1 },
+  priceDesc: { pricePerPerson: -1, _id: 1 },
+};
 
 function toPlainId(value) {
   return value?.toString?.() ?? value;
@@ -104,6 +109,101 @@ function getManagerProfileQuery(userId) {
   return { $or: [{ userId: { $in: identifiers } }, { _id: { $in: identifiers } }] };
 }
 
+function packageIdQuery(id) {
+  if (ObjectId.isValid(id)) {
+    return { $or: [{ _id: new ObjectId(id) }, { _id: id }] };
+  }
+
+  return { _id: id };
+}
+
+function serializeManagerPackage(packageDocument, categoryName) {
+  return {
+    _id: toPlainId(packageDocument._id),
+    categoryId: toPlainId(packageDocument.categoryId),
+    category: categoryName || "Uncategorized",
+    name: packageDocument.name,
+    description: packageDocument.description || "",
+    image: packageDocument.image || "",
+    pricePerPerson: Number(packageDocument.pricePerPerson) || 0,
+    minGuests: Number(packageDocument.minGuests) || null,
+    menuItems: Array.isArray(packageDocument.menuItems)
+      ? packageDocument.menuItems.map((item) => ({
+          ...item,
+          _id: toPlainId(item._id),
+        }))
+      : [],
+    isActive: packageDocument.isActive !== false,
+    createdAt: packageDocument.createdAt || null,
+    updatedAt: packageDocument.updatedAt || null,
+  };
+}
+
+async function getActiveCategory(categoryId) {
+  if (!categoryId) return null;
+
+  const query = ObjectId.isValid(categoryId)
+    ? { $or: [{ _id: new ObjectId(categoryId) }, { _id: categoryId }], isActive: { $ne: false } }
+    : { _id: categoryId, isActive: { $ne: false } };
+
+  return getCollection("categories").findOne(query, { projection: { name: 1 } });
+}
+
+function normalizeMenuItems(menuItems) {
+  if (!Array.isArray(menuItems)) return [];
+
+  return menuItems
+    .filter((item) => item && typeof item.name === "string" && item.name.trim())
+    .map((item) => ({
+      name: item.name.trim(),
+      description: typeof item.description === "string" ? item.description.trim() : "",
+      category: typeof item.category === "string" ? item.category.trim() : "",
+    }));
+}
+
+function validatePackageInput(body) {
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const image = typeof body?.image === "string" ? body.image.trim() : "";
+  const categoryId = typeof body?.categoryId === "string" ? body.categoryId.trim() : "";
+  const pricePerPerson = Number(body?.pricePerPerson);
+  const minGuests = Number(body?.minGuests);
+  const menuItems = normalizeMenuItems(body?.menuItems);
+
+  if (!name || name.length > 120) return { error: "Package name is required and must be 120 characters or fewer." };
+  if (!description || description.length > 1000) return { error: "Package description is required and must be 1,000 characters or fewer." };
+  if (image && !/^https?:\/\//i.test(image)) return { error: "Package image must be a valid http or https URL." };
+  if (!categoryId) return { error: "A catering category is required." };
+  if (!Number.isFinite(pricePerPerson) || pricePerPerson <= 0) return { error: "Price per person must be greater than zero." };
+  if (!Number.isInteger(minGuests) || minGuests <= 0) return { error: "Minimum guest count must be a positive whole number." };
+  if (menuItems.length > 30) return { error: "A package can contain up to 30 menu items." };
+
+  return {
+    value: {
+      name,
+      description,
+      image,
+      categoryId: ObjectId.isValid(categoryId) ? new ObjectId(categoryId) : categoryId,
+      pricePerPerson,
+      minGuests,
+      menuItems,
+    },
+  };
+}
+
+const MANAGER_PACKAGE_PROJECTION = {
+  categoryId: 1,
+  name: 1,
+  description: 1,
+  image: 1,
+  pricePerPerson: 1,
+  minGuests: 1,
+  menuItems: 1,
+  isActive: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
 function serializeManagerProfile(session, profile) {
   return {
     name: session.user.name || profile?.name || "Manager",
@@ -137,6 +237,134 @@ async function getCustomerMap(bookings) {
     return values.map((value) => [value, document]);
   }));
 }
+
+router.get("/packages", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const packagesCollection = getCollection("packages");
+    const categoriesCollection = getCollection("categories");
+    const filter = managerFilter(session.user.id);
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const categoryName = typeof req.query.category === "string" ? req.query.category.trim() : "";
+    const availability = typeof req.query.availability === "string" ? req.query.availability : "all";
+    const requestedPage = Math.max(Number.parseInt(req.query.page, 10) || 1, 1);
+    const requestedLimit = Math.max(Number.parseInt(req.query.limit, 10) || 12, 1);
+    const limit = Math.min(requestedLimit, 50);
+
+    if (search) {
+      const expression = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      filter.$or = [{ name: expression }, { description: expression }, { "menuItems.name": expression }];
+    }
+
+    if (availability === "active") filter.isActive = { $ne: false };
+    if (availability === "inactive") filter.isActive = false;
+
+    if (categoryName && categoryName !== "All categories") {
+      const category = await categoriesCollection.findOne({
+        name: new RegExp(`^${categoryName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+        isActive: { $ne: false },
+      }, { projection: { _id: 1 } });
+
+      if (!category) {
+        return res.status(200).json({ data: [], totalPackages: 0, currentPage: 1, totalPages: 0, limit, pagination: { totalPackages: 0, currentPage: 1, totalPages: 0, limit } });
+      }
+
+      filter.categoryId = category._id;
+    }
+
+    const sort = PACKAGE_SORTS[req.query.sort] || PACKAGE_SORTS.default;
+    const totalPackages = await packagesCollection.countDocuments(filter);
+    const totalPages = totalPackages === 0 ? 0 : Math.ceil(totalPackages / limit);
+    const currentPage = totalPages === 0 ? 1 : Math.min(requestedPage, totalPages);
+    const [packageDocuments, categories] = await Promise.all([
+      packagesCollection.find(filter, { projection: MANAGER_PACKAGE_PROJECTION }).sort(sort).skip((currentPage - 1) * limit).limit(limit).toArray(),
+      categoriesCollection.find({ isActive: { $ne: false } }, { projection: { name: 1 } }).toArray(),
+    ]);
+    const categoryMap = new Map(categories.map((category) => [toPlainId(category._id), category.name]));
+
+    return res.status(200).json({
+      data: packageDocuments.map((packageDocument) => serializeManagerPackage(packageDocument, categoryMap.get(toPlainId(packageDocument.categoryId)))),
+      totalPackages,
+      currentPage,
+      totalPages,
+      limit,
+      pagination: { totalPackages, currentPage, totalPages, limit },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/packages", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const validation = validatePackageInput(req.body);
+    if (validation.error) return res.status(400).json({ message: validation.error });
+
+    const category = await getActiveCategory(req.body.categoryId);
+    if (!category) return res.status(400).json({ message: "The selected category is not available." });
+
+    const now = new Date();
+    const packageDocument = {
+      ...validation.value,
+      managerId: session.user.id,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await getCollection("packages").insertOne(packageDocument);
+
+    return res.status(201).json({ data: serializeManagerPackage({ ...packageDocument, _id: result.insertedId }, category.name) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/packages/:id", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const validation = validatePackageInput(req.body);
+    if (validation.error) return res.status(400).json({ message: validation.error });
+
+    const category = await getActiveCategory(req.body.categoryId);
+    if (!category) return res.status(400).json({ message: "The selected category is not available." });
+
+    const update = await getCollection("packages").updateOne(
+      { ...managerFilter(session.user.id), ...packageIdQuery(req.params.id) },
+      { $set: { ...validation.value, updatedAt: new Date() } },
+    );
+    if (!update.matchedCount) return res.status(404).json({ message: "Package not found." });
+
+    const updatedPackage = await getCollection("packages").findOne(packageIdQuery(req.params.id), { projection: MANAGER_PACKAGE_PROJECTION });
+    return res.status(200).json({ data: serializeManagerPackage(updatedPackage, category.name) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/packages/:id/status", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+    if (typeof req.body?.isActive !== "boolean") return res.status(400).json({ message: "isActive must be a boolean." });
+
+    const update = await getCollection("packages").updateOne(
+      { ...managerFilter(session.user.id), ...packageIdQuery(req.params.id) },
+      { $set: { isActive: req.body.isActive, updatedAt: new Date() } },
+    );
+    if (!update.matchedCount) return res.status(404).json({ message: "Package not found." });
+
+    return res.status(200).json({ message: `Package ${req.body.isActive ? "activated" : "set inactive"} successfully.` });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 router.get("/dashboard", async (req, res, next) => {
   try {
