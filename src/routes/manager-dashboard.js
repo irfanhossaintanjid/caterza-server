@@ -22,6 +22,7 @@ const MANAGER_BOOKING_TRANSITIONS = {
   cancelled: new Set(),
   completed: new Set(),
 };
+const MANAGER_EVENT_STATUSES = new Set(["confirmed", "preparation", "in_progress", "completed"]);
 const PACKAGE_SORTS = {
   default: { createdAt: -1, _id: -1 },
   priceAsc: { pricePerPerson: 1, _id: 1 },
@@ -389,6 +390,92 @@ router.get("/bookings", async (req, res, next) => {
       totalPages,
       limit,
       pagination: { totalBookings, currentPage, totalPages, limit },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/events", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const bookingsCollection = getCollection("bookings");
+    const baseFilter = {
+      ...managerFilter(session.user.id),
+      bookingStatus: { $in: [...MANAGER_EVENT_STATUSES] },
+    };
+    const filter = { ...baseFilter };
+    const conditions = [];
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const eventDate = typeof req.query.eventDate === "string" ? req.query.eventDate.trim() : "";
+    const requestedPage = toPositiveInteger(req.query.page, 1);
+    const limit = Math.min(toPositiveInteger(req.query.limit, 10), 50);
+
+    if (status) {
+      if (!MANAGER_EVENT_STATUSES.has(status)) return res.status(400).json({ message: "Invalid event status filter." });
+      filter.bookingStatus = status;
+    }
+
+    if (search) {
+      const expression = new RegExp(escapeRegex(search), "i");
+      const matchingCustomers = await getDB().collection("user").find(
+        { $or: [{ name: expression }, { email: expression }] },
+        { projection: { id: 1, _id: 1 } },
+      ).toArray();
+      const customerIds = matchingCustomers.flatMap((customer) => [customer.id, customer._id].filter(Boolean));
+      conditions.push({
+        $or: [
+          { bookingNumber: expression },
+          { packageName: expression },
+          { "packageSnapshot.name": expression },
+          { customerName: expression },
+          { customerEmail: expression },
+          ...(customerIds.length ? [{ customerId: { $in: customerIds } }] : []),
+        ],
+      });
+    }
+
+    if (eventDate) {
+      const parsedDate = new Date(`${eventDate}T00:00:00.000Z`);
+      if (Number.isNaN(parsedDate.getTime())) return res.status(400).json({ message: "Invalid event date filter." });
+      const nextDate = new Date(parsedDate);
+      nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+      conditions.push({
+        $or: [
+          { eventDate: { $gte: parsedDate, $lt: nextDate } },
+          { eventDate: new RegExp(`^${escapeRegex(eventDate)}`) },
+        ],
+      });
+    }
+
+    if (conditions.length) filter.$and = conditions;
+
+    const totalEvents = await bookingsCollection.countDocuments(filter);
+    const totalPages = totalEvents ? Math.ceil(totalEvents / limit) : 0;
+    const currentPage = totalPages ? Math.min(requestedPage, totalPages) : 1;
+    const [eventDocuments, upcomingEvents, preparationEvents, inProgressEvents, completedEvents] = await Promise.all([
+      bookingsCollection.find(filter, { projection: MANAGER_BOOKING_PROJECTION })
+        .sort({ eventDate: 1, createdAt: -1, _id: -1 })
+        .skip((currentPage - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "confirmed" }),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "preparation" }),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "in_progress" }),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "completed" }),
+    ]);
+
+    return res.status(200).json({
+      data: await serializeManagerBookings(eventDocuments),
+      stats: { upcomingEvents, preparationEvents, inProgressEvents, completedEvents },
+      totalEvents,
+      currentPage,
+      totalPages,
+      limit,
+      pagination: { totalEvents, currentPage, totalPages, limit },
     });
   } catch (error) {
     return next(error);
