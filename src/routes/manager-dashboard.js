@@ -23,6 +23,11 @@ const MANAGER_BOOKING_TRANSITIONS = {
   completed: new Set(),
 };
 const MANAGER_EVENT_STATUSES = new Set(["confirmed", "preparation", "in_progress", "completed"]);
+const MANAGER_PAYMENT_STATUSES = new Set(["unpaid", "pending", "paid", "failed", "refunded"]);
+const MANAGER_PAYMENT_SORTS = {
+  newest: { paidAt: -1, paymentDate: -1, createdAt: -1, _id: -1 },
+  oldest: { paidAt: 1, paymentDate: 1, createdAt: 1, _id: 1 },
+};
 const PACKAGE_SORTS = {
   default: { createdAt: -1, _id: -1 },
   priceAsc: { pricePerPerson: 1, _id: 1 },
@@ -288,6 +293,60 @@ async function serializeManagerBookings(bookings) {
   return bookings.map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap));
 }
 
+function managerPaymentProjection() {
+  return {
+    transactionId: 1,
+    bookingId: 1,
+    amount: 1,
+    totalAmount: 1,
+    status: 1,
+    paymentMethod: 1,
+    method: 1,
+    gateway: 1,
+    provider: 1,
+    paymentDate: 1,
+    paidAt: 1,
+    createdAt: 1,
+  };
+}
+
+function serializeManagerPayment(payment, booking, userMap) {
+  const bookingId = toPlainId(payment.bookingId);
+  const bookingSnapshot = booking?.packageSnapshot || {};
+  const customer = serializeCustomer(userMap.get(toPlainId(booking?.customerId)), booking || {});
+
+  return {
+    _id: toPlainId(payment._id),
+    transactionId: payment.transactionId || `TXN-${toPlainId(payment._id)}`,
+    bookingId,
+    bookingNumber: booking?.bookingNumber || bookingId || "Booking reference unavailable",
+    customer,
+    packageName: bookingSnapshot.name || booking?.packageName || "Catering package",
+    paymentDate: payment.paidAt || payment.paymentDate || payment.createdAt || null,
+    paymentMethod: payment.paymentMethod || payment.method || payment.gateway || payment.provider || "Not specified",
+    amount: toAmount(payment.amount ?? payment.totalAmount ?? booking?.totalAmount),
+    status: payment.status || "unpaid",
+  };
+}
+
+function managerPaymentDateFilter(paymentDate) {
+  const parsedDate = new Date(`${paymentDate}T00:00:00.000Z`);
+  if (Number.isNaN(parsedDate.getTime())) return null;
+  const nextDate = new Date(parsedDate);
+  nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+
+  return {
+    $or: [
+      { paidAt: { $gte: parsedDate, $lt: nextDate } },
+      { paymentDate: { $gte: parsedDate, $lt: nextDate } },
+      { createdAt: { $gte: parsedDate, $lt: nextDate } },
+      { paidAt: new RegExp(`^${escapeRegex(paymentDate)}`) },
+      { paymentDate: new RegExp(`^${escapeRegex(paymentDate)}`) },
+      { createdAt: new RegExp(`^${escapeRegex(paymentDate)}`) },
+    ],
+  };
+}
+
 const MANAGER_BOOKING_PROJECTION = {
   customerId: 1,
   customerName: 1,
@@ -476,6 +535,112 @@ router.get("/events", async (req, res, next) => {
       totalPages,
       limit,
       pagination: { totalEvents, currentPage, totalPages, limit },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/payments", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const bookingsCollection = getCollection("bookings");
+    const paymentsCollection = getCollection("payments");
+    const bookingDocuments = await bookingsCollection.find(
+      managerFilter(session.user.id),
+      { projection: MANAGER_BOOKING_PROJECTION },
+    ).toArray();
+    const customerMap = await getCustomerMap(bookingDocuments);
+    const paymentBookingIds = getPaymentBookingIds(bookingDocuments);
+    const allPaymentDocuments = paymentBookingIds.length
+      ? await paymentsCollection.find(
+        { bookingId: { $in: paymentBookingIds } },
+        { projection: managerPaymentProjection() },
+      ).toArray()
+      : [];
+    const paymentStatusByBooking = buildPaymentStatusMap(allPaymentDocuments);
+    const bookingMap = new Map(bookingDocuments.map((booking) => [toPlainId(booking._id), booking]));
+    const stats = {
+      totalRevenueReceived: allPaymentDocuments
+        .filter((payment) => payment.status === "paid")
+        .reduce((total, payment) => total + toAmount(payment.amount ?? payment.totalAmount ?? bookingMap.get(toPlainId(payment.bookingId))?.totalAmount), 0),
+      successfulTransactions: allPaymentDocuments.filter((payment) => payment.status === "paid").length,
+      pendingPayments: allPaymentDocuments.filter((payment) => payment.status === "pending").length,
+      completedEventsAwaitingPayment: bookingDocuments.filter((booking) => {
+        const status = paymentStatusByBooking.get(toPlainId(booking._id)) || booking.paymentStatus || "unpaid";
+        return booking.bookingStatus === "completed" && !["paid", "refunded"].includes(status);
+      }).length,
+    };
+    const requestedPage = toPositiveInteger(req.query.page, 1);
+    const limit = Math.min(toPositiveInteger(req.query.limit, 10), 50);
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const paymentDate = typeof req.query.paymentDate === "string" ? req.query.paymentDate.trim() : "";
+    const conditions = [];
+
+    if (status) {
+      if (!MANAGER_PAYMENT_STATUSES.has(status)) return res.status(400).json({ message: "Invalid payment status filter." });
+      conditions.push({ status });
+    }
+
+    if (paymentDate) {
+      const dateFilter = managerPaymentDateFilter(paymentDate);
+      if (!dateFilter) return res.status(400).json({ message: "Invalid payment date filter." });
+      conditions.push(dateFilter);
+    }
+
+    if (search) {
+      const expression = new RegExp(escapeRegex(search), "i");
+      const matchingBookingIds = bookingDocuments
+        .filter((booking) => expression.test(booking.bookingNumber || "")
+          || expression.test(booking.packageName || "")
+          || expression.test(booking.packageSnapshot?.name || "")
+          || expression.test(booking.customerName || "")
+          || expression.test(booking.customerEmail || "")
+          || expression.test(serializeCustomer(customerMap.get(toPlainId(booking.customerId)), booking).name))
+        .flatMap((booking) => {
+          const bookingId = toPlainId(booking._id);
+          return ObjectId.isValid(bookingId) ? [bookingId, new ObjectId(bookingId)] : [bookingId];
+        });
+      conditions.push({
+        $or: [
+          { transactionId: expression },
+          { bookingId: { $in: matchingBookingIds } },
+        ],
+      });
+    }
+
+    const filter = paymentBookingIds.length ? { bookingId: { $in: paymentBookingIds } } : { bookingId: { $in: [] } };
+    if (conditions.length) filter.$and = conditions;
+    const totalPayments = paymentBookingIds.length ? await paymentsCollection.countDocuments(filter) : 0;
+    const totalPages = totalPayments ? Math.ceil(totalPayments / limit) : 0;
+    const currentPage = totalPages ? Math.min(requestedPage, totalPages) : 1;
+    const paymentDocuments = totalPayments
+      ? await paymentsCollection.find(filter, { projection: managerPaymentProjection() })
+        .sort(MANAGER_PAYMENT_SORTS[req.query.sort] || MANAGER_PAYMENT_SORTS.newest)
+        .skip((currentPage - 1) * limit)
+        .limit(limit)
+        .toArray()
+      : [];
+    const awaitingPaymentEvents = bookingDocuments
+      .filter((booking) => {
+        const bookingPaymentStatus = paymentStatusByBooking.get(toPlainId(booking._id)) || booking.paymentStatus || "unpaid";
+        return booking.bookingStatus === "completed" && !["paid", "refunded"].includes(bookingPaymentStatus);
+      })
+      .sort((a, b) => new Date(a.eventDate || 0).getTime() - new Date(b.eventDate || 0).getTime())
+      .map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap));
+
+    return res.status(200).json({
+      data: paymentDocuments.map((payment) => serializeManagerPayment(payment, bookingMap.get(toPlainId(payment.bookingId)), customerMap)),
+      awaitingPaymentEvents,
+      stats,
+      totalPayments,
+      currentPage,
+      totalPages,
+      limit,
+      pagination: { totalPayments, currentPage, totalPages, limit },
     });
   } catch (error) {
     return next(error);
