@@ -28,6 +28,8 @@ const MANAGER_PAYMENT_SORTS = {
   newest: { paidAt: -1, paymentDate: -1, createdAt: -1, _id: -1 },
   oldest: { paidAt: 1, paymentDate: 1, createdAt: 1, _id: 1 },
 };
+const MAX_MANAGER_PROFILE_TEXT = 500;
+const MAX_MANAGER_PROFILE_URL = 2048;
 const PACKAGE_SORTS = {
   default: { createdAt: -1, _id: -1 },
   priceAsc: { pricePerPerson: 1, _id: 1 },
@@ -250,6 +252,90 @@ function serializeManagerProfile(session, profile) {
     image: session.user.image || profile?.image || profile?.logo || null,
     role: "manager",
     businessName: profile?.businessName || profile?.companyName || "Caterza Manager Portal",
+  };
+}
+
+function createManagerProfileError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function readManagerProfileText(body, field, maxLength, label, required = false) {
+  if (body[field] === undefined) {
+    if (required) throw createManagerProfileError(400, `${label} is required.`);
+    return undefined;
+  }
+
+  if (typeof body[field] !== "string") {
+    throw createManagerProfileError(400, `${label} must be text.`);
+  }
+
+  const value = body[field].trim();
+  if (required && !value) throw createManagerProfileError(400, `${label} is required.`);
+  if (value.length > maxLength) throw createManagerProfileError(400, `${label} must be ${maxLength} characters or fewer.`);
+  return value;
+}
+
+function readManagerProfileUrl(body, field, label) {
+  if (body[field] === undefined) return undefined;
+  if (body[field] === null || body[field] === "") return null;
+  if (typeof body[field] !== "string" || body[field].length > MAX_MANAGER_PROFILE_URL) {
+    throw createManagerProfileError(400, `${label} URL is invalid.`);
+  }
+
+  let imageUrl;
+  try {
+    imageUrl = new URL(body[field]);
+  } catch {
+    throw createManagerProfileError(400, `${label} URL is invalid.`);
+  }
+
+  if (!["http:", "https:"].includes(imageUrl.protocol)) {
+    throw createManagerProfileError(400, `${label} URL is invalid.`);
+  }
+
+  return body[field];
+}
+
+function serializeManagerBusinessProfile(session, profile) {
+  return {
+    id: toPlainId(profile?._id) || null,
+    businessName: profile?.businessName || profile?.companyName || "Your catering business",
+    businessCategory: profile?.businessCategory || profile?.category || "Catering & Events",
+    businessDescription: profile?.businessDescription || profile?.description || "Add a short description for your catering business.",
+    businessImage: profile?.businessImage || profile?.coverImage || profile?.bannerImage || profile?.businessLogo || null,
+    businessAddress: profile?.businessAddress || profile?.address || "Address not added yet",
+    contactPhone: profile?.contactPhone || profile?.businessPhone || "",
+    manager: {
+      name: session.user.name || profile?.name || "Manager",
+      email: session.user.email || profile?.contactEmail || profile?.email || "",
+      phone: session.user.phone || profile?.managerPhone || "",
+      image: session.user.image || null,
+    },
+    role: "manager",
+  };
+}
+
+function validateManagerBusinessProfile(body) {
+  const businessName = readManagerProfileText(body, "businessName", 120, "Business name", true);
+  const businessCategory = readManagerProfileText(body, "businessCategory", 80, "Business category", true);
+  const businessDescription = readManagerProfileText(body, "businessDescription", MAX_MANAGER_PROFILE_TEXT, "Business description", true);
+  const businessAddress = readManagerProfileText(body, "businessAddress", 240, "Business address", true);
+  const contactPhone = readManagerProfileText(body, "contactPhone", 30, "Business contact number");
+  const managerName = readManagerProfileText(body, "managerName", 100, "Manager name", true);
+  const managerPhone = readManagerProfileText(body, "managerPhone", 30, "Manager contact number");
+  const businessImage = readManagerProfileUrl(body, "businessImage", "Business image");
+
+  return {
+    businessName,
+    businessCategory,
+    businessDescription,
+    businessAddress,
+    ...(contactPhone === undefined ? {} : { contactPhone }),
+    ...(managerName === undefined ? {} : { managerName }),
+    ...(managerPhone === undefined ? {} : { managerPhone }),
+    ...(businessImage === undefined ? {} : { businessImage }),
   };
 }
 
@@ -677,6 +763,72 @@ router.patch("/bookings/:id/status", async (req, res, next) => {
     if (!result.modifiedCount) return res.status(409).json({ message: "The booking changed before your update completed. Refresh and try again." });
 
     return res.status(200).json({ message: `Booking ${nextStatus} successfully.`, data: { _id: bookingId.toString(), bookingStatus: nextStatus } });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/profile", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const profile = await getCollection("managerProfiles").findOne(getManagerProfileQuery(session.user.id));
+    return res.status(200).json({ data: serializeManagerBusinessProfile(session, profile) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/profile", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    if (Object.prototype.hasOwnProperty.call(body, "role") || Object.prototype.hasOwnProperty.call(body, "email")) {
+      throw createManagerProfileError(400, "Role and email cannot be changed from the manager profile.");
+    }
+
+    const profileInput = validateManagerBusinessProfile(body);
+    const managerProfileCollection = getCollection("managerProfiles");
+    const existingProfile = await managerProfileCollection.findOne(getManagerProfileQuery(session.user.id));
+    const now = new Date();
+    const profileUpdate = {
+      businessName: profileInput.businessName,
+      businessCategory: profileInput.businessCategory,
+      businessDescription: profileInput.businessDescription,
+      businessAddress: profileInput.businessAddress,
+      ...(profileInput.contactPhone === undefined ? {} : { contactPhone: profileInput.contactPhone }),
+      ...(profileInput.managerPhone === undefined ? {} : { managerPhone: profileInput.managerPhone }),
+      ...(profileInput.businessImage === undefined ? {} : { businessImage: profileInput.businessImage }),
+      updatedAt: now,
+    };
+
+    if (existingProfile) {
+      await managerProfileCollection.updateOne({ _id: existingProfile._id }, { $set: profileUpdate });
+    } else {
+      await managerProfileCollection.insertOne({
+        userId: session.user.id,
+        ...profileUpdate,
+        createdAt: now,
+      });
+    }
+
+    const userUpdate = {
+      ...(profileInput.managerName === undefined ? {} : { name: profileInput.managerName }),
+      ...(profileInput.managerPhone === undefined ? {} : { phone: profileInput.managerPhone }),
+    };
+    if (Object.keys(userUpdate).length > 0) {
+      await getAuth().api.updateUser({ headers: req.headers, body: userUpdate });
+    }
+
+    const refreshedSession = await getAuth().api.getSession({ headers: req.headers });
+    const updatedProfile = await managerProfileCollection.findOne(getManagerProfileQuery(session.user.id));
+    return res.status(200).json({
+      message: "Business profile updated successfully.",
+      data: serializeManagerBusinessProfile(refreshedSession || session, updatedProfile),
+    });
   } catch (error) {
     return next(error);
   }

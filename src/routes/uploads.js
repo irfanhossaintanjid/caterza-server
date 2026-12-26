@@ -152,4 +152,21 @@ router.post("/package-image", imageUploadRateLimit, requireManager, runMultipart
   }
 });
 
+router.post("/manager-profile-image", imageUploadRateLimit, requireManager, runMultipartUpload, async (req, res, next) => {
+  try {
+    if (!req.file) {
+      throw createUploadError(400, "Select a JPG, JPEG, PNG, or WEBP image first.", "IMAGE_REQUIRED");
+    }
+
+    const imageUrl = await uploadToImgBB(req.file, "Business image");
+    return res.status(200).json({
+      success: true,
+      message: "Business image uploaded successfully.",
+      data: { imageUrl },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 export default router;
