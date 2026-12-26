@@ -11,6 +11,7 @@ import customerPaymentActionsRouter from "./routes/customer-payment-actions.js";
 import customerReviewsRouter from "./routes/customer-reviews.js";
 import uploadsRouter from "./routes/uploads.js";
 import managerDashboardRouter from "./routes/manager-dashboard.js";
+import adminDashboardRouter from "./routes/admin-dashboard.js";
 
 const app = express();
 
@@ -43,6 +44,7 @@ app.use("/api/customer", customerPaymentActionsRouter);
 app.use("/api/customer", customerReviewsRouter);
 app.use("/api/uploads", uploadsRouter);
 app.use("/api/manager", managerDashboardRouter);
+app.use("/api/admin", adminDashboardRouter);
 
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found." });
