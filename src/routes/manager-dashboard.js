@@ -135,6 +135,11 @@ async function getManagerSession(req) {
     return { error: { status: 403, message: "This dashboard is available for manager accounts only." } };
   }
 
+  const managerProfile = await getCollection("managerProfiles").findOne(getManagerProfileQuery(session.user.id), { projection: { isActive: 1 } });
+  if (managerProfile?.isActive === false) {
+    return { error: { status: 403, message: "This manager account has been deactivated by an administrator." } };
+  }
+
   return { session };
 }
 
