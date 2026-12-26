@@ -14,6 +14,7 @@ import managerDashboardRouter from "./routes/manager-dashboard.js";
 import adminDashboardRouter from "./routes/admin-dashboard.js";
 import adminManagersRouter from "./routes/admin-managers.js";
 import adminCustomersRouter from "./routes/admin-customers.js";
+import adminPackagesRouter from "./routes/admin-packages.js";
 
 const app = express();
 
@@ -49,6 +50,7 @@ app.use("/api/manager", managerDashboardRouter);
 app.use("/api/admin", adminDashboardRouter);
 app.use("/api/admin", adminManagersRouter);
 app.use("/api/admin", adminCustomersRouter);
+app.use("/api/admin", adminPackagesRouter);
 
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found." });
