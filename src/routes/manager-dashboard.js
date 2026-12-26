@@ -7,6 +7,21 @@ import { getDB } from "../config/db.js";
 const router = express.Router();
 const BOOKING_STATUSES = new Set(["pending", "confirmed", "rejected", "cancelled", "preparation", "in_progress", "completed"]);
 const UPCOMING_STATUSES = new Set(["confirmed", "preparation", "in_progress"]);
+const MANAGER_BOOKING_SORTS = {
+  newest: { createdAt: -1, _id: -1 },
+  oldest: { createdAt: 1, _id: 1 },
+  eventSoonest: { eventDate: 1, createdAt: -1, _id: -1 },
+  eventLatest: { eventDate: -1, createdAt: -1, _id: -1 },
+};
+const MANAGER_BOOKING_TRANSITIONS = {
+  pending: new Set(["confirmed", "rejected"]),
+  confirmed: new Set(["preparation"]),
+  preparation: new Set(["in_progress"]),
+  in_progress: new Set(["completed"]),
+  rejected: new Set(),
+  cancelled: new Set(),
+  completed: new Set(),
+};
 const PACKAGE_SORTS = {
   default: { createdAt: -1, _id: -1 },
   priceAsc: { pricePerPerson: 1, _id: 1 },
@@ -20,6 +35,15 @@ function toPlainId(value) {
 function toAmount(value) {
   const amount = Number(value);
   return Number.isFinite(amount) ? amount : 0;
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function toPositiveInteger(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function managerIdentifiers(userId) {
@@ -80,6 +104,8 @@ function serializeBooking(booking, paymentStatusByBooking, userMap) {
     customer,
     packageName: packageSnapshot.name || booking.packageName || "Catering package",
     packageImage: packageSnapshot.image || booking.packageImage || null,
+    category: packageSnapshot.category || booking.packageCategory || "Uncategorized",
+    eventType: booking.eventType || booking.eventCategory || booking.occasion || "Not specified",
     eventDate: booking.eventDate || null,
     eventLocation: booking.eventLocation || booking.venue || booking.location || "Location not provided",
     guestCount: booking.guestCount ?? booking.numberOfGuests ?? null,
@@ -244,6 +270,165 @@ async function getCustomerMap(bookings) {
     return values.map((value) => [value, document]);
   }));
 }
+
+async function serializeManagerBookings(bookings) {
+  if (!bookings.length) return [];
+
+  const customerMap = await getCustomerMap(bookings);
+  const paymentBookingIds = getPaymentBookingIds(bookings);
+  const paymentDocuments = paymentBookingIds.length
+    ? await getCollection("payments").find(
+      { bookingId: { $in: paymentBookingIds } },
+      { projection: { bookingId: 1, status: 1 } },
+    ).toArray()
+    : [];
+  const paymentStatusByBooking = buildPaymentStatusMap(paymentDocuments);
+
+  return bookings.map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap));
+}
+
+const MANAGER_BOOKING_PROJECTION = {
+  customerId: 1,
+  customerName: 1,
+  customerEmail: 1,
+  customer: 1,
+  bookingNumber: 1,
+  packageName: 1,
+  packageCategory: 1,
+  packageImage: 1,
+  packageSnapshot: 1,
+  eventType: 1,
+  eventCategory: 1,
+  occasion: 1,
+  eventDate: 1,
+  eventLocation: 1,
+  venue: 1,
+  location: 1,
+  guestCount: 1,
+  numberOfGuests: 1,
+  totalAmount: 1,
+  bookingStatus: 1,
+  paymentStatus: 1,
+  specialRequirements: 1,
+  notes: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+router.get("/bookings", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const bookingsCollection = getCollection("bookings");
+    const baseFilter = managerFilter(session.user.id);
+    const filter = { ...baseFilter };
+    const conditions = [];
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const bookingStatus = typeof req.query.bookingStatus === "string" ? req.query.bookingStatus.trim() : "";
+    const eventDate = typeof req.query.eventDate === "string" ? req.query.eventDate.trim() : "";
+    const requestedPage = toPositiveInteger(req.query.page, 1);
+    const limit = Math.min(toPositiveInteger(req.query.limit, 12), 50);
+
+    if (bookingStatus) {
+      if (!BOOKING_STATUSES.has(bookingStatus)) return res.status(400).json({ message: "Invalid booking status filter." });
+      filter.bookingStatus = bookingStatus;
+    }
+
+    if (search) {
+      const expression = new RegExp(escapeRegex(search), "i");
+      const matchingCustomers = await getDB().collection("user").find(
+        { $or: [{ name: expression }, { email: expression }] },
+        { projection: { id: 1, _id: 1 } },
+      ).toArray();
+      const customerIds = matchingCustomers.flatMap((customer) => [customer.id, customer._id].filter(Boolean));
+      conditions.push({
+        $or: [
+          { bookingNumber: expression },
+          { packageName: expression },
+          { "packageSnapshot.name": expression },
+          { customerName: expression },
+          { customerEmail: expression },
+          ...(customerIds.length ? [{ customerId: { $in: customerIds } }] : []),
+        ],
+      });
+    }
+
+    if (eventDate) {
+      const parsedDate = new Date(`${eventDate}T00:00:00.000Z`);
+      if (Number.isNaN(parsedDate.getTime())) return res.status(400).json({ message: "Invalid event date filter." });
+      const nextDate = new Date(parsedDate);
+      nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+      conditions.push({
+        $or: [
+          { eventDate: { $gte: parsedDate, $lt: nextDate } },
+          { eventDate: new RegExp(`^${escapeRegex(eventDate)}`) },
+        ],
+      });
+    }
+
+    if (conditions.length) filter.$and = conditions;
+
+    const totalBookings = await bookingsCollection.countDocuments(filter);
+    const totalPages = totalBookings ? Math.ceil(totalBookings / limit) : 0;
+    const currentPage = totalPages ? Math.min(requestedPage, totalPages) : 1;
+    const sort = MANAGER_BOOKING_SORTS[req.query.sort] || MANAGER_BOOKING_SORTS.newest;
+    const [bookingDocuments, totalRequests, pendingRequests, acceptedRequests, rejectedRequests] = await Promise.all([
+      bookingsCollection.find(filter, { projection: MANAGER_BOOKING_PROJECTION }).sort(sort).skip((currentPage - 1) * limit).limit(limit).toArray(),
+      bookingsCollection.countDocuments(baseFilter),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "pending" }),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "confirmed" }),
+      bookingsCollection.countDocuments({ ...baseFilter, bookingStatus: "rejected" }),
+    ]);
+
+    return res.status(200).json({
+      data: await serializeManagerBookings(bookingDocuments),
+      stats: { totalRequests, pendingRequests, acceptedRequests, rejectedRequests },
+      totalBookings,
+      currentPage,
+      totalPages,
+      limit,
+      pagination: { totalBookings, currentPage, totalPages, limit },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/bookings/:id/status", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const bookingId = ObjectId.isValid(req.params.id) ? new ObjectId(req.params.id) : null;
+    const nextStatus = typeof req.body?.bookingStatus === "string" ? req.body.bookingStatus.trim() : "";
+    if (!bookingId) return res.status(400).json({ message: "Invalid booking ID." });
+    if (!BOOKING_STATUSES.has(nextStatus)) return res.status(400).json({ message: "Invalid booking status." });
+
+    const bookingsCollection = getCollection("bookings");
+    const booking = await bookingsCollection.findOne(
+      { ...managerFilter(session.user.id), _id: bookingId },
+      { projection: { bookingStatus: 1 } },
+    );
+    if (!booking) return res.status(404).json({ message: "Booking request not found." });
+    if (booking.bookingStatus === nextStatus) return res.status(409).json({ message: "The booking is already in this status." });
+
+    const allowedStatuses = MANAGER_BOOKING_TRANSITIONS[booking.bookingStatus] || new Set();
+    if (!allowedStatuses.has(nextStatus)) {
+      return res.status(409).json({ message: `A ${booking.bookingStatus || "unknown"} booking cannot be changed to ${nextStatus}.` });
+    }
+
+    const result = await bookingsCollection.updateOne(
+      { ...managerFilter(session.user.id), _id: bookingId, bookingStatus: booking.bookingStatus },
+      { $set: { bookingStatus: nextStatus, updatedAt: new Date() } },
+    );
+    if (!result.modifiedCount) return res.status(409).json({ message: "The booking changed before your update completed. Refresh and try again." });
+
+    return res.status(200).json({ message: `Booking ${nextStatus} successfully.`, data: { _id: bookingId.toString(), bookingStatus: nextStatus } });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 router.get("/packages", async (req, res, next) => {
   try {
