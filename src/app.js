@@ -13,6 +13,7 @@ import uploadsRouter from "./routes/uploads.js";
 import managerDashboardRouter from "./routes/manager-dashboard.js";
 import adminDashboardRouter from "./routes/admin-dashboard.js";
 import adminManagersRouter from "./routes/admin-managers.js";
+import adminCustomersRouter from "./routes/admin-customers.js";
 
 const app = express();
 
@@ -47,6 +48,7 @@ app.use("/api/uploads", uploadsRouter);
 app.use("/api/manager", managerDashboardRouter);
 app.use("/api/admin", adminDashboardRouter);
 app.use("/api/admin", adminManagersRouter);
+app.use("/api/admin", adminCustomersRouter);
 
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found." });
