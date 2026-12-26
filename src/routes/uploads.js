@@ -2,6 +2,7 @@ import express from "express";
 import multer from "multer";
 import path from "node:path";
 import { env } from "../config/env.js";
+import { getAuth } from "../config/auth.js";
 
 const router = express.Router();
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
@@ -25,7 +26,7 @@ function getClientKey(req) {
   return req.ip || req.socket.remoteAddress || "unknown";
 }
 
-function profileImageRateLimit(req, res, next) {
+function imageUploadRateLimit(req, res, next) {
   const now = Date.now();
   for (const [key, entry] of rateLimitStore) {
     if (now >= entry.resetAt) rateLimitStore.delete(key);
@@ -41,7 +42,7 @@ function profileImageRateLimit(req, res, next) {
 
   if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
     res.setHeader("Retry-After", Math.ceil((existing.resetAt - now) / 1000));
-    return res.status(429).json({ message: "Too many profile image uploads. Please try again later." });
+    return res.status(429).json({ message: "Too many image uploads. Please try again later." });
   }
 
   existing.count += 1;
@@ -75,9 +76,9 @@ function runMultipartUpload(req, res, next) {
   });
 }
 
-async function uploadToImgBB(file) {
+async function uploadToImgBB(file, imageLabel) {
   if (!env.imgbbApiKey) {
-    throw createUploadError(503, "Profile image uploads are not configured yet.", "IMGBB_NOT_CONFIGURED");
+    throw createUploadError(503, `${imageLabel} uploads are not configured yet.`, "IMGBB_NOT_CONFIGURED");
   }
 
   const formData = new URLSearchParams();
@@ -98,22 +99,52 @@ async function uploadToImgBB(file) {
   const imageUrl = payload?.data?.url;
 
   if (!response.ok || payload?.success !== true || typeof imageUrl !== "string" || imageUrl.length === 0) {
-    throw createUploadError(502, "The profile image could not be uploaded. Please try again.", "IMGBB_UPLOAD_FAILED");
+    throw createUploadError(502, `The ${imageLabel.toLowerCase()} could not be uploaded. Please try again.`, "IMGBB_UPLOAD_FAILED");
   }
 
   return imageUrl;
 }
 
-router.post("/profile-image", profileImageRateLimit, runMultipartUpload, async (req, res, next) => {
+router.post("/profile-image", imageUploadRateLimit, runMultipartUpload, async (req, res, next) => {
   try {
     if (!req.file) {
       throw createUploadError(400, "Select a JPG, JPEG, PNG, or WEBP image first.", "IMAGE_REQUIRED");
     }
 
-    const imageUrl = await uploadToImgBB(req.file);
+    const imageUrl = await uploadToImgBB(req.file, "Profile image");
     return res.status(200).json({
       success: true,
       message: "Profile image uploaded successfully.",
+      data: { imageUrl },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+async function requireManager(req, res, next) {
+  try {
+    const session = await getAuth().api.getSession({ headers: req.headers });
+    if (!session?.user) return res.status(401).json({ message: "You must be signed in to upload a package image." });
+    if ((session.user.role || "customer").toLowerCase() !== "manager") {
+      return res.status(403).json({ message: "Only manager accounts can upload package images." });
+    }
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
+
+router.post("/package-image", imageUploadRateLimit, requireManager, runMultipartUpload, async (req, res, next) => {
+  try {
+    if (!req.file) {
+      throw createUploadError(400, "Select a JPG, JPEG, PNG, or WEBP image first.", "IMAGE_REQUIRED");
+    }
+
+    const imageUrl = await uploadToImgBB(req.file, "Package image");
+    return res.status(200).json({
+      success: true,
+      message: "Package image uploaded successfully.",
       data: { imageUrl },
     });
   } catch (error) {

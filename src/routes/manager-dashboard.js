@@ -124,6 +124,7 @@ function serializeManagerPackage(packageDocument, categoryName) {
     category: categoryName || "Uncategorized",
     name: packageDocument.name,
     description: packageDocument.description || "",
+    additionalInfo: packageDocument.additionalInfo || "",
     image: packageDocument.image || "",
     pricePerPerson: Number(packageDocument.pricePerPerson) || 0,
     minGuests: Number(packageDocument.minGuests) || null,
@@ -169,9 +170,12 @@ function validatePackageInput(body) {
   const pricePerPerson = Number(body?.pricePerPerson);
   const minGuests = Number(body?.minGuests);
   const menuItems = normalizeMenuItems(body?.menuItems);
+  const isActive = typeof body?.isActive === "boolean" ? body.isActive : undefined;
+  const additionalInfo = typeof body?.additionalInfo === "string" ? body.additionalInfo.trim() : undefined;
 
   if (!name || name.length > 120) return { error: "Package name is required and must be 120 characters or fewer." };
   if (!description || description.length > 1000) return { error: "Package description is required and must be 1,000 characters or fewer." };
+  if (additionalInfo && additionalInfo.length > 1000) return { error: "Additional package information must be 1,000 characters or fewer." };
   if (image && !/^https?:\/\//i.test(image)) return { error: "Package image must be a valid http or https URL." };
   if (!categoryId) return { error: "A catering category is required." };
   if (!Number.isFinite(pricePerPerson) || pricePerPerson <= 0) return { error: "Price per person must be greater than zero." };
@@ -187,6 +191,8 @@ function validatePackageInput(body) {
       pricePerPerson,
       minGuests,
       menuItems,
+      ...(additionalInfo === undefined ? {} : { additionalInfo }),
+      ...(isActive === undefined ? {} : { isActive }),
     },
   };
 }
@@ -195,6 +201,7 @@ const MANAGER_PACKAGE_PROJECTION = {
   categoryId: 1,
   name: 1,
   description: 1,
+  additionalInfo: 1,
   image: 1,
   pricePerPerson: 1,
   minGuests: 1,
@@ -312,7 +319,7 @@ router.post("/packages", async (req, res, next) => {
     const packageDocument = {
       ...validation.value,
       managerId: session.user.id,
-      isActive: true,
+      isActive: validation.value.isActive ?? true,
       createdAt: now,
       updatedAt: now,
     };
