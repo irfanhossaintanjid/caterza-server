@@ -16,6 +16,7 @@ import adminManagersRouter from "./routes/admin-managers.js";
 import adminCustomersRouter from "./routes/admin-customers.js";
 import adminPackagesRouter from "./routes/admin-packages.js";
 import adminCategoriesRouter from "./routes/admin-categories.js";
+import adminBookingsRouter from "./routes/admin-bookings.js";
 
 const app = express();
 
@@ -53,6 +54,7 @@ app.use("/api/admin", adminManagersRouter);
 app.use("/api/admin", adminCustomersRouter);
 app.use("/api/admin", adminPackagesRouter);
 app.use("/api/admin", adminCategoriesRouter);
+app.use("/api/admin", adminBookingsRouter);
 
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found." });
