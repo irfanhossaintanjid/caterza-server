@@ -76,4 +76,8 @@ export const env = Object.freeze({
   googleClientId: process.env.GOOGLE_CLIENT_ID?.trim() || "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || "",
   imgbbApiKey: process.env.IMGBB_API_KEY?.trim() || "",
+  cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || "",
+  cloudflareApiToken: process.env.CLOUDFLARE_API_TOKEN?.trim() || "",
+  cloudflareAiModel: process.env.CLOUDFLARE_AI_MODEL?.trim() || "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  chatbotRequireAuth: process.env.CHATBOT_REQUIRE_AUTH?.trim() === "true",
 });

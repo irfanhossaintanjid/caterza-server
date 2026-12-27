@@ -9,6 +9,7 @@ export const COLLECTION_NAMES = Object.freeze({
   payments: "payments",
   reviews: "reviews",
   notifications: "notifications",
+  wishlists: "wishlists",
 });
 
 function getCollectionName(collectionKey) {

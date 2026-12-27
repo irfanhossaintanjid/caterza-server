@@ -85,6 +85,16 @@ export const INDEX_DEFINITIONS = [
     keys: { dedupeKey: 1 },
     options: { unique: true, sparse: true, name: "notifications_dedupe_key_unique" },
   },
+  {
+    collection: "wishlists",
+    keys: { userId: 1, packageId: 1 },
+    options: { unique: true, name: "wishlists_user_package_unique" },
+  },
+  {
+    collection: "wishlists",
+    keys: { userId: 1, createdAt: -1 },
+    options: { name: "wishlists_user_created_at" },
+  },
 ];
 
 function getKeySignature(keys) {
