@@ -11,6 +11,7 @@ import {
 import { validatePackageInput } from "../lib/package-input.js";
 import { buildBookingStatusNotification, createNotification } from "../lib/notifications.js";
 import { PACKAGE_HAS_BOOKINGS_MESSAGE, packageHasBookings } from "../lib/package-delete.js";
+import { sendBookingStatusEmail } from "../lib/email.js";
 
 const router = express.Router();
 const BOOKING_STATUSES = new Set(["pending", "confirmed", "rejected", "cancelled", "preparation", "in_progress", "completed"]);
@@ -704,7 +705,7 @@ router.patch("/bookings/:id/status", async (req, res, next) => {
     const bookingsCollection = getCollection("bookings");
     const booking = await bookingsCollection.findOne(
       { ...managerFilter(session.user.id), _id: bookingId },
-      { projection: { bookingStatus: 1, customerId: 1, bookingNumber: 1, packageName: 1, packageSnapshot: 1 } },
+      { projection: { bookingStatus: 1, customerId: 1, bookingNumber: 1, packageName: 1, packageSnapshot: 1, eventDate: 1, eventLocation: 1, venue: 1, location: 1, guestCount: 1, numberOfGuests: 1, totalAmount: 1 } },
     );
     if (!booking) return res.status(404).json({ message: "Booking request not found." });
     if (booking.bookingStatus === nextStatus) return res.status(409).json({ message: "The booking is already in this status." });
@@ -722,6 +723,22 @@ router.patch("/bookings/:id/status", async (req, res, next) => {
 
     const notification = buildBookingStatusNotification(booking, nextStatus);
     if (notification.userId) await createNotification(notification);
+
+    if (["confirmed", "rejected"].includes(nextStatus)) {
+      const customerUser = await getDB().collection("user").findOne({
+        $or: [{ id: booking.customerId }, { _id: booking.customerId }, ...(ObjectId.isValid(String(booking.customerId)) ? [{ _id: new ObjectId(String(booking.customerId)) }] : [])],
+      });
+      await sendBookingStatusEmail({
+        to: customerUser?.email,
+        customerName: customerUser?.name,
+        booking: {
+          ...booking,
+          eventLocation: booking.eventLocation || booking.location || booking.venue || "",
+          guestCount: booking.guestCount ?? booking.numberOfGuests ?? null,
+        },
+        status: nextStatus,
+      }).catch(() => null);
+    }
 
     return res.status(200).json({ message: `Booking ${nextStatus} successfully.`, data: { _id: bookingId.toString(), bookingStatus: nextStatus } });
   } catch (error) {

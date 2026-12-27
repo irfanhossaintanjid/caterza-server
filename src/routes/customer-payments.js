@@ -2,6 +2,7 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/collections.js";
 import { getTrustedSession } from "../middleware/auth.js";
+import { createBookingInvoicePdf, createPaymentReceiptPdf } from "../lib/pdf.js";
 
 const router = express.Router();
 const DEFAULT_LIMIT = 8;
@@ -192,6 +193,88 @@ router.get("/payments", async (req, res, next) => {
       limit,
       pagination: { totalPayments, currentPage, totalPages, limit },
     });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/bookings/:id/invoice", async (req, res, next) => {
+  try {
+    const { session } = await getCustomerSession(req);
+    const bookingId = ObjectId.isValid(req.params.id) ? new ObjectId(req.params.id) : null;
+    if (!bookingId) {
+      return res.status(400).json({ message: "Invalid booking ID." });
+    }
+
+    const booking = await getCollection("bookings").findOne({
+      _id: bookingId,
+      customerId: session.user.id,
+    });
+    if (!booking) {
+      return res.status(404).json({ message: "Booking not found." });
+    }
+
+    const payment = await getCollection("payments").findOne({
+      bookingId: { $in: [bookingId, bookingId.toString()] },
+    }, { sort: { paidAt: -1, paymentDate: -1, createdAt: -1, _id: -1 } });
+    const pdfBytes = await createBookingInvoicePdf({
+      booking,
+      payment,
+      customer: { name: session.user.name, email: session.user.email },
+    });
+    const safeBookingNumber = String(booking.bookingNumber || bookingId.toString()).replace(/[^A-Za-z0-9_-]/g, "");
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="Caterza-Invoice-${safeBookingNumber}.pdf"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Length", pdfBytes.length);
+    return res.status(200).send(Buffer.from(pdfBytes));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/payments/:id/receipt", async (req, res, next) => {
+  try {
+    const { session } = await getCustomerSession(req);
+    const paymentId = ObjectId.isValid(req.params.id) ? new ObjectId(req.params.id) : null;
+
+    if (!paymentId) {
+      return res.status(400).json({ message: "Invalid payment ID." });
+    }
+
+    const payment = await getCollection("payments").findOne({ _id: paymentId });
+    if (!payment) {
+      return res.status(404).json({ message: "Payment record not found." });
+    }
+
+    const bookingId = toPlainId(payment.bookingId);
+    const bookingIdentifiers = ObjectId.isValid(bookingId) ? [bookingId, new ObjectId(bookingId)] : [bookingId];
+    const booking = await getCollection("bookings").findOne({
+      _id: { $in: bookingIdentifiers },
+      customerId: session.user.id,
+    });
+
+    if (!booking) {
+      return res.status(404).json({ message: "Payment record not found." });
+    }
+
+    if (!["paid", "refunded"].includes(payment.status)) {
+      return res.status(409).json({ message: "A receipt is available only after the payment is completed." });
+    }
+
+    const pdfBytes = await createPaymentReceiptPdf({
+      payment,
+      booking,
+      customer: { name: session.user.name, email: session.user.email },
+    });
+    const safeTransactionId = String(payment.transactionId || paymentId.toString()).replace(/[^A-Za-z0-9_-]/g, "");
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="Caterza-Receipt-${safeTransactionId}.pdf"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Length", pdfBytes.length);
+    return res.status(200).send(Buffer.from(pdfBytes));
   } catch (error) {
     return next(error);
   }

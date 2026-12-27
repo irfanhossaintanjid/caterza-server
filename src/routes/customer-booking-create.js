@@ -2,6 +2,7 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/collections.js";
 import { getTrustedSession } from "../middleware/auth.js";
+import { sendBookingRequestReceivedEmail } from "../lib/email.js";
 
 const router = express.Router();
 const MAX_SPECIAL_REQUIREMENTS_LENGTH = 2000;
@@ -254,6 +255,12 @@ router.post("/bookings", async (req, res, next) => {
         data: serializeCreatedBooking(concurrentBooking),
       });
     }
+
+    await sendBookingRequestReceivedEmail({
+      to: session.user.email,
+      customerName: session.user.name,
+      booking,
+    }).catch(() => null);
 
     return res.status(201).json({
       success: true,

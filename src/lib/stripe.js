@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/collections.js";
 import { buildPaymentSuccessNotification, createNotification } from "./notifications.js";
+import { getDB } from "../config/db.js";
+import { sendPaymentCompletedEmail } from "./email.js";
 
 const STRIPE_API_BASE = "https://api.stripe.com/v1";
 const WEBHOOK_TOLERANCE_SECONDS = 300;
@@ -310,6 +312,15 @@ export async function finalizePaidStripeSession({ stripeSession, booking, paymen
   if (finalizedPayment) {
     const notification = buildPaymentSuccessNotification(booking, finalizedPayment);
     if (notification.userId) await createNotification(notification);
+    const customerUser = await getDB().collection("user").findOne({
+      $or: [{ id: booking.customerId }, { _id: booking.customerId }, ...(ObjectId.isValid(String(booking.customerId)) ? [{ _id: new ObjectId(String(booking.customerId)) }] : [])],
+    });
+    await sendPaymentCompletedEmail({
+      to: customerUser?.email,
+      customerName: customerUser?.name,
+      booking,
+      payment: finalizedPayment,
+    }).catch(() => null);
   }
 
   return finalizedPayment;
