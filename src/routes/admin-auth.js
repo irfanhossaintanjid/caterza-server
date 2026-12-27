@@ -1,7 +1,7 @@
-import { getAuth } from "../config/auth.js";
+import { getTrustedSession } from "../middleware/auth.js";
 
 export async function getAdminSession(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
+  const session = getTrustedSession(req);
 
   if (!session?.user) {
     const error = new Error("You must be signed in to view the admin dashboard.");

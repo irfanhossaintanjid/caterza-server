@@ -1,7 +1,7 @@
 import express from "express";
 import { ObjectId } from "mongodb";
-import { getAuth } from "../config/auth.js";
 import { getCollection } from "../config/collections.js";
+import { getTrustedSession } from "../middleware/auth.js";
 
 const router = express.Router();
 const DEFAULT_LIMIT = 8;
@@ -109,7 +109,7 @@ function buildStats(serializedBookings) {
 }
 
 async function getCustomerSession(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
+  const session = getTrustedSession(req);
 
   if (!session?.user) {
     const error = new Error("You must be signed in to view your bookings.");
@@ -166,16 +166,7 @@ async function findManagerProfile(booking) {
 
 router.get("/dashboard", async (req, res, next) => {
   try {
-    const session = await getAuth().api.getSession({ headers: req.headers });
-
-    if (!session?.user) {
-      return res.status(401).json({ message: "You must be signed in to view the customer dashboard." });
-    }
-
-    const role = session.user.role || "customer";
-    if (role !== "customer") {
-      return res.status(403).json({ message: "This dashboard is available for customer accounts only." });
-    }
+    const { session, role } = await getCustomerSession(req);
 
     const bookingsCollection = getCollection("bookings");
     const paymentsCollection = getCollection("payments");
@@ -390,6 +381,7 @@ router.get("/bookings/:id", async (req, res, next) => {
           name: item.name || "Menu item",
           description: item.description || "",
           category: item.category || "",
+          ...(typeof item.image === "string" && item.image ? { image: item.image } : {}),
         }))
       : [];
 

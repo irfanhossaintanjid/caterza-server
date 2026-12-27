@@ -1,6 +1,7 @@
 import { getDB } from "./db.js";
 
 export const COLLECTION_NAMES = Object.freeze({
+  user: "user",
   managerProfiles: "managerProfiles",
   categories: "categories",
   packages: "packages",

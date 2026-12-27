@@ -1,8 +1,16 @@
 import express from "express";
 import { ObjectId } from "mongodb";
-import { getAuth } from "../config/auth.js";
 import { getCollection } from "../config/collections.js";
 import { getDB } from "../config/db.js";
+import { getTrustedSession, userIdentityQuery } from "../middleware/auth.js";
+import {
+  aggregateCompletedAwaitingPayment,
+  aggregateManagerBookingOverview,
+  aggregatePaymentsByManagerBookings,
+} from "../lib/analytics-pipelines.js";
+import { validatePackageInput } from "../lib/package-input.js";
+import { buildBookingStatusNotification, createNotification } from "../lib/notifications.js";
+import { PACKAGE_HAS_BOOKINGS_MESSAGE, packageHasBookings } from "../lib/package-delete.js";
 
 const router = express.Router();
 const BOOKING_STATUSES = new Set(["pending", "confirmed", "rejected", "cancelled", "preparation", "in_progress", "completed"]);
@@ -125,7 +133,7 @@ function serializeBooking(booking, paymentStatusByBooking, userMap) {
 }
 
 async function getManagerSession(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
+  const session = getTrustedSession(req);
 
   if (!session?.user) {
     return { error: { status: 401, message: "You must be signed in to view the manager dashboard." } };
@@ -187,53 +195,6 @@ async function getActiveCategory(categoryId) {
     : { _id: categoryId, isActive: { $ne: false } };
 
   return getCollection("categories").findOne(query, { projection: { name: 1 } });
-}
-
-function normalizeMenuItems(menuItems) {
-  if (!Array.isArray(menuItems)) return [];
-
-  return menuItems
-    .filter((item) => item && typeof item.name === "string" && item.name.trim())
-    .map((item) => ({
-      name: item.name.trim(),
-      description: typeof item.description === "string" ? item.description.trim() : "",
-      category: typeof item.category === "string" ? item.category.trim() : "",
-    }));
-}
-
-function validatePackageInput(body) {
-  const name = typeof body?.name === "string" ? body.name.trim() : "";
-  const description = typeof body?.description === "string" ? body.description.trim() : "";
-  const image = typeof body?.image === "string" ? body.image.trim() : "";
-  const categoryId = typeof body?.categoryId === "string" ? body.categoryId.trim() : "";
-  const pricePerPerson = Number(body?.pricePerPerson);
-  const minGuests = Number(body?.minGuests);
-  const menuItems = normalizeMenuItems(body?.menuItems);
-  const isActive = typeof body?.isActive === "boolean" ? body.isActive : undefined;
-  const additionalInfo = typeof body?.additionalInfo === "string" ? body.additionalInfo.trim() : undefined;
-
-  if (!name || name.length > 120) return { error: "Package name is required and must be 120 characters or fewer." };
-  if (!description || description.length > 1000) return { error: "Package description is required and must be 1,000 characters or fewer." };
-  if (additionalInfo && additionalInfo.length > 1000) return { error: "Additional package information must be 1,000 characters or fewer." };
-  if (image && !/^https?:\/\//i.test(image)) return { error: "Package image must be a valid http or https URL." };
-  if (!categoryId) return { error: "A catering category is required." };
-  if (!Number.isFinite(pricePerPerson) || pricePerPerson <= 0) return { error: "Price per person must be greater than zero." };
-  if (!Number.isInteger(minGuests) || minGuests <= 0) return { error: "Minimum guest count must be a positive whole number." };
-  if (menuItems.length > 30) return { error: "A package can contain up to 30 menu items." };
-
-  return {
-    value: {
-      name,
-      description,
-      image,
-      categoryId: ObjectId.isValid(categoryId) ? new ObjectId(categoryId) : categoryId,
-      pricePerPerson,
-      minGuests,
-      menuItems,
-      ...(additionalInfo === undefined ? {} : { additionalInfo }),
-      ...(isActive === undefined ? {} : { isActive }),
-    },
-  };
 }
 
 const MANAGER_PACKAGE_PROJECTION = {
@@ -639,30 +600,26 @@ router.get("/payments", async (req, res, next) => {
 
     const bookingsCollection = getCollection("bookings");
     const paymentsCollection = getCollection("payments");
-    const bookingDocuments = await bookingsCollection.find(
-      managerFilter(session.user.id),
-      { projection: MANAGER_BOOKING_PROJECTION },
-    ).toArray();
+    const currentManagerFilter = managerFilter(session.user.id);
+    const [paymentSummary, awaitingPaymentResult, bookingDocuments] = await Promise.all([
+      aggregatePaymentsByManagerBookings(bookingsCollection, currentManagerFilter),
+      aggregateCompletedAwaitingPayment(bookingsCollection, currentManagerFilter, {
+        limit: 0,
+        sort: { eventDate: 1, createdAt: 1 },
+      }),
+      bookingsCollection.find(currentManagerFilter, { projection: MANAGER_BOOKING_PROJECTION }).toArray(),
+    ]);
     const customerMap = await getCustomerMap(bookingDocuments);
     const paymentBookingIds = getPaymentBookingIds(bookingDocuments);
-    const allPaymentDocuments = paymentBookingIds.length
-      ? await paymentsCollection.find(
-        { bookingId: { $in: paymentBookingIds } },
-        { projection: managerPaymentProjection() },
-      ).toArray()
-      : [];
-    const paymentStatusByBooking = buildPaymentStatusMap(allPaymentDocuments);
     const bookingMap = new Map(bookingDocuments.map((booking) => [toPlainId(booking._id), booking]));
+    const awaitingStatusMap = new Map(
+      awaitingPaymentResult.bookings.map((booking) => [toPlainId(booking._id), booking.effectivePaymentStatus || booking.paymentStatus || "unpaid"]),
+    );
     const stats = {
-      totalRevenueReceived: allPaymentDocuments
-        .filter((payment) => payment.status === "paid")
-        .reduce((total, payment) => total + toAmount(payment.amount ?? payment.totalAmount ?? bookingMap.get(toPlainId(payment.bookingId))?.totalAmount), 0),
-      successfulTransactions: allPaymentDocuments.filter((payment) => payment.status === "paid").length,
-      pendingPayments: allPaymentDocuments.filter((payment) => payment.status === "pending").length,
-      completedEventsAwaitingPayment: bookingDocuments.filter((booking) => {
-        const status = paymentStatusByBooking.get(toPlainId(booking._id)) || booking.paymentStatus || "unpaid";
-        return booking.bookingStatus === "completed" && !["paid", "refunded"].includes(status);
-      }).length,
+      totalRevenueReceived: paymentSummary.totalRevenueReceived,
+      successfulTransactions: paymentSummary.successfulTransactions,
+      pendingPayments: paymentSummary.pendingPayments,
+      completedEventsAwaitingPayment: awaitingPaymentResult.count,
     };
     const requestedPage = toPositiveInteger(req.query.page, 1);
     const limit = Math.min(toPositiveInteger(req.query.limit, 10), 50);
@@ -715,17 +672,13 @@ router.get("/payments", async (req, res, next) => {
         .limit(limit)
         .toArray()
       : [];
-    const awaitingPaymentEvents = bookingDocuments
-      .filter((booking) => {
-        const bookingPaymentStatus = paymentStatusByBooking.get(toPlainId(booking._id)) || booking.paymentStatus || "unpaid";
-        return booking.bookingStatus === "completed" && !["paid", "refunded"].includes(bookingPaymentStatus);
-      })
-      .sort((a, b) => new Date(a.eventDate || 0).getTime() - new Date(b.eventDate || 0).getTime())
-      .map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap));
+    const awaitingPaymentEvents = awaitingPaymentResult.bookings
+      .map((booking) => serializeBooking(booking, awaitingStatusMap, customerMap));
 
     return res.status(200).json({
       data: paymentDocuments.map((payment) => serializeManagerPayment(payment, bookingMap.get(toPlainId(payment.bookingId)), customerMap)),
       awaitingPaymentEvents,
+      monthlyRevenue: paymentSummary.monthlyRevenue,
       stats,
       totalPayments,
       currentPage,
@@ -751,7 +704,7 @@ router.patch("/bookings/:id/status", async (req, res, next) => {
     const bookingsCollection = getCollection("bookings");
     const booking = await bookingsCollection.findOne(
       { ...managerFilter(session.user.id), _id: bookingId },
-      { projection: { bookingStatus: 1 } },
+      { projection: { bookingStatus: 1, customerId: 1, bookingNumber: 1, packageName: 1, packageSnapshot: 1 } },
     );
     if (!booking) return res.status(404).json({ message: "Booking request not found." });
     if (booking.bookingStatus === nextStatus) return res.status(409).json({ message: "The booking is already in this status." });
@@ -766,6 +719,9 @@ router.patch("/bookings/:id/status", async (req, res, next) => {
       { $set: { bookingStatus: nextStatus, updatedAt: new Date() } },
     );
     if (!result.modifiedCount) return res.status(409).json({ message: "The booking changed before your update completed. Refresh and try again." });
+
+    const notification = buildBookingStatusNotification(booking, nextStatus);
+    if (notification.userId) await createNotification(notification);
 
     return res.status(200).json({ message: `Booking ${nextStatus} successfully.`, data: { _id: bookingId.toString(), bookingStatus: nextStatus } });
   } catch (error) {
@@ -825,10 +781,13 @@ router.patch("/profile", async (req, res, next) => {
       ...(profileInput.managerPhone === undefined ? {} : { phone: profileInput.managerPhone }),
     };
     if (Object.keys(userUpdate).length > 0) {
-      await getAuth().api.updateUser({ headers: req.headers, body: userUpdate });
+      await getCollection("user").updateOne(
+        userIdentityQuery(session.user.id),
+        { $set: { ...userUpdate, updatedAt: new Date() } },
+      );
     }
 
-    const refreshedSession = await getAuth().api.getSession({ headers: req.headers });
+    const refreshedSession = { ...session, user: { ...session.user, ...userUpdate } };
     const updatedProfile = await managerProfileCollection.findOne(getManagerProfileQuery(session.user.id));
     return res.status(200).json({
       message: "Business profile updated successfully.",
@@ -967,6 +926,31 @@ router.patch("/packages/:id/status", async (req, res, next) => {
   }
 });
 
+router.delete("/packages/:id", async (req, res, next) => {
+  try {
+    const { session, error } = await getManagerSession(req);
+    if (error) return res.status(error.status).json({ message: error.message });
+
+    const packagesCollection = getCollection("packages");
+    const existingPackage = await packagesCollection.findOne(
+      { ...managerFilter(session.user.id), ...packageIdQuery(req.params.id) },
+      { projection: { _id: 1 } },
+    );
+    if (!existingPackage) return res.status(404).json({ message: "Package not found." });
+
+    if (await packageHasBookings(existingPackage._id)) {
+      return res.status(409).json({ message: PACKAGE_HAS_BOOKINGS_MESSAGE });
+    }
+
+    const result = await packagesCollection.deleteOne({ _id: existingPackage._id, ...managerFilter(session.user.id) });
+    if (!result.deletedCount) return res.status(404).json({ message: "Package not found." });
+
+    return res.status(200).json({ message: "Package deleted successfully." });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.get("/dashboard", async (req, res, next) => {
   try {
     const { session, error } = await getManagerSession(req);
@@ -975,41 +959,65 @@ router.get("/dashboard", async (req, res, next) => {
     const bookingsCollection = getCollection("bookings");
     const paymentsCollection = getCollection("payments");
     const packagesCollection = getCollection("packages");
-    const [managerProfile, totalPackages, bookingDocuments] = await Promise.all([
+    const currentManagerFilter = managerFilter(session.user.id);
+    const dashboardBookingProjection = {
+      customerId: 1,
+      customerName: 1,
+      customerEmail: 1,
+      customer: 1,
+      bookingNumber: 1,
+      packageName: 1,
+      packageImage: 1,
+      packageSnapshot: 1,
+      eventDate: 1,
+      eventLocation: 1,
+      venue: 1,
+      location: 1,
+      guestCount: 1,
+      numberOfGuests: 1,
+      totalAmount: 1,
+      bookingStatus: 1,
+      paymentStatus: 1,
+      createdAt: 1,
+    };
+
+    const [
+      managerProfile,
+      totalPackages,
+      bookingOverview,
+      paymentSummary,
+      awaitingPaymentResult,
+      recentBookingDocuments,
+      upcomingBookingDocuments,
+    ] = await Promise.all([
       getCollection("managerProfiles").findOne(
         getManagerProfileQuery(session.user.id),
         { projection: { name: 1, businessName: 1, companyName: 1, image: 1, logo: 1, contactEmail: 1, email: 1 } },
       ),
-      packagesCollection.countDocuments({ ...managerFilter(session.user.id), isActive: { $ne: false } }),
+      packagesCollection.countDocuments({ ...currentManagerFilter, isActive: { $ne: false } }),
+      aggregateManagerBookingOverview(bookingsCollection, currentManagerFilter),
+      aggregatePaymentsByManagerBookings(bookingsCollection, currentManagerFilter),
+      aggregateCompletedAwaitingPayment(bookingsCollection, currentManagerFilter, { limit: 0 }),
+      bookingsCollection.find(currentManagerFilter, { projection: dashboardBookingProjection })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(5)
+        .toArray(),
       bookingsCollection.find(
-        managerFilter(session.user.id),
         {
-          projection: {
-            customerId: 1,
-            customerName: 1,
-            customerEmail: 1,
-            customer: 1,
-            bookingNumber: 1,
-            packageName: 1,
-            packageImage: 1,
-            packageSnapshot: 1,
-            eventDate: 1,
-            eventLocation: 1,
-            venue: 1,
-            location: 1,
-            guestCount: 1,
-            numberOfGuests: 1,
-            totalAmount: 1,
-            bookingStatus: 1,
-            paymentStatus: 1,
-            createdAt: 1,
-          },
+          ...currentManagerFilter,
+          bookingStatus: { $in: [...UPCOMING_STATUSES] },
+          eventDate: { $gte: new Date() },
         },
-      ).sort({ createdAt: -1, _id: -1 }).toArray(),
+        { projection: dashboardBookingProjection },
+      )
+        .sort({ eventDate: 1, _id: 1 })
+        .limit(5)
+        .toArray(),
     ]);
 
-    const customerMap = await getCustomerMap(bookingDocuments);
-    const paymentBookingIds = getPaymentBookingIds(bookingDocuments);
+    const referencedBookings = [...recentBookingDocuments, ...upcomingBookingDocuments];
+    const customerMap = await getCustomerMap(referencedBookings);
+    const paymentBookingIds = getPaymentBookingIds(referencedBookings);
     const paymentDocuments = paymentBookingIds.length
       ? await paymentsCollection.find(
         { bookingId: { $in: paymentBookingIds } },
@@ -1017,45 +1025,27 @@ router.get("/dashboard", async (req, res, next) => {
       ).toArray()
       : [];
     const paymentStatusByBooking = buildPaymentStatusMap(paymentDocuments);
-    const serializedBookings = bookingDocuments.map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap));
-
-    const paidBookings = serializedBookings.filter((booking) => booking.paymentStatus === "paid");
-    const awaitingPaymentBookings = serializedBookings.filter(
-      (booking) => booking.bookingStatus === "completed" && !["paid", "refunded"].includes(booking.paymentStatus),
-    );
-    const paidBookingIds = new Set(paidBookings.map((booking) => booking._id));
-    const verifiedPaymentCount = paymentDocuments.filter((payment) => payment.status === "paid")
-      .filter((payment) => paidBookingIds.has(toPlainId(payment.bookingId))).length || paidBookings.length;
-    const totalRevenueReceived = paidBookings.reduce((total, booking) => total + booking.totalAmount, 0);
-    const pendingCustomerPayments = awaitingPaymentBookings.reduce((total, booking) => total + booking.totalAmount, 0);
-    const now = Date.now();
-    const upcomingEvents = serializedBookings
-      .filter((booking) => {
-        const eventTimestamp = new Date(booking.eventDate || "").getTime();
-        return UPCOMING_STATUSES.has(booking.bookingStatus) && Number.isFinite(eventTimestamp) && eventTimestamp >= now;
-      })
-      .sort((a, b) => new Date(a.eventDate || 0).getTime() - new Date(b.eventDate || 0).getTime())
-      .slice(0, 5);
 
     return res.status(200).json({
       data: {
         user: serializeManagerProfile(session, managerProfile),
         stats: {
           totalPackages,
-          totalBookingRequests: serializedBookings.length,
-          confirmedBookings: serializedBookings.filter((booking) => booking.bookingStatus === "confirmed").length,
-          completedEvents: serializedBookings.filter((booking) => booking.bookingStatus === "completed").length,
-          totalRevenueReceived,
-          completedAwaitingPayment: awaitingPaymentBookings.length,
+          totalBookingRequests: bookingOverview.totalBookingRequests,
+          confirmedBookings: bookingOverview.confirmedBookings,
+          completedEvents: bookingOverview.completedEvents,
+          totalRevenueReceived: paymentSummary.totalRevenueReceived,
+          completedAwaitingPayment: awaitingPaymentResult.count,
         },
         revenue: {
-          totalRevenueReceived,
-          successfulTransactions: verifiedPaymentCount,
-          pendingCustomerPayments,
-          pendingCustomerPaymentCount: awaitingPaymentBookings.length,
+          totalRevenueReceived: paymentSummary.totalRevenueReceived,
+          successfulTransactions: paymentSummary.successfulTransactions || bookingOverview.paidBookingsCount,
+          pendingCustomerPayments: awaitingPaymentResult.totalAmount,
+          pendingCustomerPaymentCount: awaitingPaymentResult.count,
+          monthlyRevenue: paymentSummary.monthlyRevenue,
         },
-        recentBookingRequests: serializedBookings.slice(0, 5),
-        upcomingEvents,
+        recentBookingRequests: recentBookingDocuments.map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap)),
+        upcomingEvents: upcomingBookingDocuments.map((booking) => serializeBooking(booking, paymentStatusByBooking, customerMap)),
       },
     });
   } catch (error) {

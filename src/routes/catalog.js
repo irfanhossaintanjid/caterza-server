@@ -1,6 +1,8 @@
 import express from "express";
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/collections.js";
+import { getDB } from "../config/db.js";
+import { getVerifiedPublicReviews, identifierValues, summarizeReviews } from "../lib/public-reviews.js";
 
 const router = express.Router();
 const DEFAULT_LIMIT = 12;
@@ -38,6 +40,7 @@ function serializePackage(packageDocument, categoryName) {
     category: categoryName || "Uncategorized",
     name: packageDocument.name,
     description: packageDocument.description || "",
+    additionalInfo: packageDocument.additionalInfo || "",
     image: packageDocument.image || "",
     pricePerPerson: packageDocument.pricePerPerson,
     minGuests: packageDocument.minGuests || null,
@@ -61,13 +64,80 @@ async function getCategoryMap(categoriesCollection) {
 function packageProjection() {
   return {
     categoryId: 1,
+    managerId: 1,
     name: 1,
     description: 1,
+    additionalInfo: 1,
     image: 1,
     pricePerPerson: 1,
     minGuests: 1,
     menuItems: 1,
   };
+}
+
+async function getPackageManagerInfo(managerId) {
+  const managerIds = identifierValues(managerId);
+  if (!managerIds.length) return null;
+  const plainManagerIds = managerIds.map(toPlainId);
+
+  const [managerProfile, managerUser] = await Promise.all([
+    getCollection("managerProfiles").findOne(
+      { $or: [{ userId: { $in: managerIds } }, { _id: { $in: managerIds } }] },
+      {
+        projection: {
+          userId: 1,
+          businessName: 1,
+          companyName: 1,
+          businessCategory: 1,
+          category: 1,
+          businessDescription: 1,
+          description: 1,
+          businessAddress: 1,
+          address: 1,
+          businessImage: 1,
+          coverImage: 1,
+          bannerImage: 1,
+          businessLogo: 1,
+          image: 1,
+          logo: 1,
+          contactPhone: 1,
+          businessPhone: 1,
+          phone: 1,
+          contactEmail: 1,
+          email: 1,
+        },
+      },
+    ),
+    getDB().collection("user").findOne(
+      { $or: [{ id: { $in: plainManagerIds } }, { _id: { $in: managerIds } }] },
+      { projection: { name: 1, email: 1, phone: 1, image: 1 } },
+    ),
+  ]);
+
+  if (!managerProfile && !managerUser) return null;
+  const profile = managerProfile || {};
+  const user = managerUser || {};
+
+  return {
+    id: toPlainId(profile.userId || managerId) || null,
+    name: user.name || profile.name || profile.managerName || "Catering manager",
+    businessName: profile.businessName || profile.companyName || "Catering business",
+    businessCategory: profile.businessCategory || profile.category || "Catering & Events",
+    businessDescription: profile.businessDescription || profile.description || "",
+    businessAddress: profile.businessAddress || profile.address || "",
+    businessImage: profile.businessImage || profile.coverImage || profile.bannerImage || profile.businessLogo || null,
+    image: user.image || profile.image || profile.logo || null,
+    contactPhone: profile.contactPhone || profile.businessPhone || profile.phone || user.phone || null,
+    contactEmail: profile.contactEmail || profile.email || user.email || null,
+  };
+}
+
+async function getPackageReviews(packageId) {
+  const reviews = await getVerifiedPublicReviews(
+    { packageId: { $in: identifierValues(packageId) } },
+    { limit: 12 },
+  );
+  return { reviews, summary: summarizeReviews(reviews) };
 }
 
 router.get("/packages", async (req, res, next) => {
@@ -178,9 +248,18 @@ router.get("/packages/:id", async (req, res, next) => {
       return res.status(404).json({ message: "Package not found." });
     }
 
-    const categoryMap = await getCategoryMap(categoriesCollection);
+    const [categoryMap, manager, reviewData] = await Promise.all([
+      getCategoryMap(categoriesCollection),
+      getPackageManagerInfo(packageDocument.managerId),
+      getPackageReviews(packageDocument._id),
+    ]);
     return res.status(200).json({
-      data: serializePackage(packageDocument, categoryMap.get(toPlainId(packageDocument.categoryId))),
+      data: {
+        ...serializePackage(packageDocument, categoryMap.get(toPlainId(packageDocument.categoryId))),
+        manager,
+        reviews: reviewData.reviews,
+        reviewSummary: reviewData.summary,
+      },
     });
   } catch (error) {
     return next(error);

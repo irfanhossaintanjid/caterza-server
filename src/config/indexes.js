@@ -80,6 +80,11 @@ export const INDEX_DEFINITIONS = [
     keys: { userId: 1, isRead: 1 },
     options: { name: "notifications_user_read_status" },
   },
+  {
+    collection: "notifications",
+    keys: { dedupeKey: 1 },
+    options: { unique: true, sparse: true, name: "notifications_dedupe_key_unique" },
+  },
 ];
 
 function getKeySignature(keys) {

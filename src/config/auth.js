@@ -1,6 +1,7 @@
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { betterAuth } from "better-auth";
 import { toNodeHandler } from "better-auth/node";
+import { jwt } from "better-auth/plugins";
 import { env } from "./env.js";
 import { getDB } from "./db.js";
 
@@ -12,11 +13,24 @@ export function initializeAuth() {
     return auth;
   }
 
+  const isHttps = env.betterAuthUrl.startsWith("https://");
+  const isCrossOrigin = env.clientUrl !== env.betterAuthUrl;
+  const useCrossOriginCookies = isHttps && (env.nodeEnv === "production" || isCrossOrigin);
+
   auth = betterAuth({
     database: mongodbAdapter(getDB(), { transaction: false }),
     baseURL: env.betterAuthUrl,
     secret: env.betterAuthSecret,
     trustedOrigins: [env.clientUrl],
+    advanced: {
+      useSecureCookies: isHttps,
+      defaultCookieAttributes: {
+        httpOnly: true,
+        sameSite: useCrossOriginCookies ? "none" : "lax",
+        secure: useCrossOriginCookies || isHttps,
+        path: "/",
+      },
+    },
     socialProviders: env.googleClientId && env.googleClientSecret
       ? {
         google: {
@@ -59,6 +73,20 @@ export function initializeAuth() {
         },
       },
     },
+    plugins: [
+      jwt({
+        jwt: {
+          issuer: env.betterAuthUrl,
+          audience: env.betterAuthUrl,
+          expirationTime: "15m",
+          definePayload: ({ user }) => ({
+            id: user.id,
+            email: user.email,
+            name: user.name,
+          }),
+        },
+      }),
+    ],
   });
 
   authHandler = toNodeHandler(auth);

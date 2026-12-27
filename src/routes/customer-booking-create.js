@@ -1,7 +1,7 @@
 import express from "express";
 import { ObjectId } from "mongodb";
-import { getAuth } from "../config/auth.js";
 import { getCollection } from "../config/collections.js";
+import { getTrustedSession } from "../middleware/auth.js";
 
 const router = express.Router();
 const MAX_SPECIAL_REQUIREMENTS_LENGTH = 2000;
@@ -108,7 +108,7 @@ function serializeCreatedBooking(booking) {
 }
 
 async function getCustomerSession(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
+  const session = getTrustedSession(req);
 
   if (!session?.user) {
     throw createBookingError(401, "You must be signed in to create a booking.");
@@ -154,6 +154,7 @@ router.post("/bookings", async (req, res, next) => {
           categoryId: 1,
           name: 1,
           description: 1,
+          additionalInfo: 1,
           image: 1,
           pricePerPerson: 1,
           minGuests: 1,
@@ -215,6 +216,7 @@ router.post("/bookings", async (req, res, next) => {
         packageId: toPlainId(packageDocument._id),
         name: packageDocument.name || "Catering package",
         description: packageDocument.description || "",
+        additionalInfo: packageDocument.additionalInfo || "",
         image: packageDocument.image || "",
         category: categoryDocument?.name || "Uncategorized",
         pricePerPerson,
@@ -225,6 +227,7 @@ router.post("/bookings", async (req, res, next) => {
               name: item.name || "Menu item",
               description: item.description || "",
               category: item.category || "",
+              ...(typeof item.image === "string" && item.image.trim() ? { image: item.image.trim() } : {}),
             }))
           : [],
       },

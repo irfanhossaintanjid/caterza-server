@@ -3,6 +3,8 @@ import { ObjectId } from "mongodb";
 import { getCollection } from "../config/collections.js";
 import { getDB } from "../config/db.js";
 import { getAdminSession } from "./admin-auth.js";
+import { validatePackageInput } from "../lib/package-input.js";
+import { PACKAGE_HAS_BOOKINGS_MESSAGE, packageHasBookings } from "../lib/package-delete.js";
 
 const router = express.Router();
 const MAX_PAGE_LIMIT = 50;
@@ -53,6 +55,7 @@ function serializeMenuItem(item) {
     name: typeof item?.name === "string" ? item.name : "Menu item",
     description: typeof item?.description === "string" ? item.description : "",
     category: typeof item?.category === "string" ? item.category : "",
+    image: typeof item?.image === "string" ? item.image : "",
   };
 }
 
@@ -198,6 +201,61 @@ router.patch("/packages/:id/visibility", async (req, res, next) => {
     if (!result.matchedCount) return res.status(404).json({ message: "Package not found." });
 
     return res.status(200).json({ message: `Package ${req.body.isActive ? "activated" : "set inactive"} successfully.` });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/packages/:id", async (req, res, next) => {
+  try {
+    await getAdminSession(req);
+    const validation = validatePackageInput(req.body);
+    if (validation.error) return res.status(400).json({ message: validation.error });
+
+    const packagesCollection = getCollection("packages");
+    const existingPackage = await packagesCollection.findOne(packageIdQuery(req.params.id), { projection: { _id: 1, managerId: 1 } });
+    if (!existingPackage) return res.status(404).json({ message: "Package not found." });
+
+    const categoriesCollection = getCollection("categories");
+    const category = await categoriesCollection.findOne({
+      _id: { $in: identifiers(validation.value.categoryId) },
+      isActive: { $ne: false },
+    }, { projection: { name: 1 } });
+    if (!category) return res.status(400).json({ message: "The selected category is not available." });
+
+    await packagesCollection.updateOne(
+      { _id: existingPackage._id },
+      { $set: { ...validation.value, updatedAt: new Date() } },
+    );
+
+    const updatedPackage = await packagesCollection.findOne({ _id: existingPackage._id }, { projection: PACKAGE_PROJECTION });
+    const managerData = await getManagerData(getDB().collection("user"), getCollection("managerProfiles"), [toPlainId(existingPackage.managerId)].filter(Boolean));
+    const categoryMap = new Map([[toPlainId(validation.value.categoryId), category.name]]);
+
+    return res.status(200).json({
+      message: "Package updated successfully.",
+      data: serializePackage(updatedPackage, categoryMap, managerData.managerMap),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/packages/:id", async (req, res, next) => {
+  try {
+    await getAdminSession(req);
+    const packagesCollection = getCollection("packages");
+    const existingPackage = await packagesCollection.findOne(packageIdQuery(req.params.id), { projection: { _id: 1 } });
+    if (!existingPackage) return res.status(404).json({ message: "Package not found." });
+
+    if (await packageHasBookings(existingPackage._id)) {
+      return res.status(409).json({ message: PACKAGE_HAS_BOOKINGS_MESSAGE });
+    }
+
+    const result = await packagesCollection.deleteOne({ _id: existingPackage._id });
+    if (!result.deletedCount) return res.status(404).json({ message: "Package not found." });
+
+    return res.status(200).json({ message: "Package deleted successfully." });
   } catch (error) {
     return next(error);
   }

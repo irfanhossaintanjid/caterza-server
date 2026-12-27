@@ -1,7 +1,7 @@
 import express from "express";
 import { ObjectId } from "mongodb";
-import { getAuth } from "../config/auth.js";
 import { getCollection } from "../config/collections.js";
+import { getTrustedSession } from "../middleware/auth.js";
 
 const router = express.Router();
 const DEFAULT_LIMIT = 8;
@@ -27,7 +27,7 @@ function toPositiveInteger(value, fallback) {
 }
 
 async function getCustomerSession(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
+  const session = getTrustedSession(req);
 
   if (!session?.user) {
     const error = new Error("You must be signed in to view your payment history.");

@@ -3,12 +3,15 @@ import express from "express";
 import { env } from "./config/env.js";
 import { getAuthHandler } from "./config/auth.js";
 import catalogRouter from "./routes/catalog.js";
+import publicReviewsRouter from "./routes/public-reviews.js";
+import customerNotificationsRouter from "./routes/customer-notifications.js";
 import customerDashboardRouter from "./routes/customer-dashboard.js";
 import customerBookingCreateRouter from "./routes/customer-booking-create.js";
 import customerPaymentsRouter from "./routes/customer-payments.js";
 import customerProfileRouter from "./routes/customer-profile.js";
 import customerPaymentActionsRouter from "./routes/customer-payment-actions.js";
 import customerReviewsRouter from "./routes/customer-reviews.js";
+import stripeWebhookRouter from "./routes/stripe-webhook.js";
 import uploadsRouter from "./routes/uploads.js";
 import managerDashboardRouter from "./routes/manager-dashboard.js";
 import adminDashboardRouter from "./routes/admin-dashboard.js";
@@ -17,20 +20,21 @@ import adminCustomersRouter from "./routes/admin-customers.js";
 import adminPackagesRouter from "./routes/admin-packages.js";
 import adminCategoriesRouter from "./routes/admin-categories.js";
 import adminBookingsRouter from "./routes/admin-bookings.js";
+import adminTransactionsRouter from "./routes/admin-transactions.js";
+import { verifyAdmin, verifyCustomer, verifyManager } from "./middleware/auth.js";
+import { databaseMiddleware } from "./middleware/databaseMiddleware.js";
 
 const app = express();
 
-app.use(cors({ origin: env.clientUrl, credentials: true }));
+app.set("trust proxy", 1);
 
-app.all("/api/auth/*splat", async (req, res, next) => {
-  try {
-    await getAuthHandler()(req, res);
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.use(express.json());
+app.use(cors({
+  origin: env.clientUrl,
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"],
+  optionsSuccessStatus: 204,
+}));
 
 app.get("/", (req, res) => {
   res.status(200).json({ message: "Welcome to the Caterza API." });
@@ -40,21 +44,39 @@ app.get("/api/health", (req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
+app.use(databaseMiddleware);
+
+app.all("/api/auth/*splat", async (req, res, next) => {
+  try {
+    await getAuthHandler()(req, res);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Mount Stripe webhook before express.json() so signature verification receives raw bytes.
+app.use("/api/webhooks", stripeWebhookRouter);
+
+app.use(express.json());
+
 app.use("/api", catalogRouter);
-app.use("/api/customer", customerDashboardRouter);
-app.use("/api/customer", customerBookingCreateRouter);
-app.use("/api/customer", customerPaymentsRouter);
-app.use("/api/customer", customerProfileRouter);
-app.use("/api/customer", customerPaymentActionsRouter);
-app.use("/api/customer", customerReviewsRouter);
+app.use("/api", publicReviewsRouter);
+app.use("/api/customer", verifyCustomer, customerDashboardRouter);
+app.use("/api/customer", verifyCustomer, customerNotificationsRouter);
+app.use("/api/customer", verifyCustomer, customerBookingCreateRouter);
+app.use("/api/customer", verifyCustomer, customerPaymentsRouter);
+app.use("/api/customer", verifyCustomer, customerProfileRouter);
+app.use("/api/customer", verifyCustomer, customerPaymentActionsRouter);
+app.use("/api/customer", verifyCustomer, customerReviewsRouter);
 app.use("/api/uploads", uploadsRouter);
-app.use("/api/manager", managerDashboardRouter);
-app.use("/api/admin", adminDashboardRouter);
-app.use("/api/admin", adminManagersRouter);
-app.use("/api/admin", adminCustomersRouter);
-app.use("/api/admin", adminPackagesRouter);
-app.use("/api/admin", adminCategoriesRouter);
-app.use("/api/admin", adminBookingsRouter);
+app.use("/api/manager", verifyManager, managerDashboardRouter);
+app.use("/api/admin", verifyAdmin, adminDashboardRouter);
+app.use("/api/admin", verifyAdmin, adminManagersRouter);
+app.use("/api/admin", verifyAdmin, adminCustomersRouter);
+app.use("/api/admin", verifyAdmin, adminPackagesRouter);
+app.use("/api/admin", verifyAdmin, adminCategoriesRouter);
+app.use("/api/admin", verifyAdmin, adminBookingsRouter);
+app.use("/api/admin", verifyAdmin, adminTransactionsRouter);
 
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found." });

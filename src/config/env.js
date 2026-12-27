@@ -29,6 +29,24 @@ function getHttpOrigin(name) {
   return url.origin;
 }
 
+function getOptionalHttpUrl(name, fallback) {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
+
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid HTTP or HTTPS URL.`);
+  }
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`${name} must use HTTP or HTTPS.`);
+  }
+
+  return url.toString().replace(/\/$/, "");
+}
+
 const portValue = process.env.PORT?.trim() || "8000";
 const port = Number(portValue);
 
@@ -50,6 +68,10 @@ export const env = Object.freeze({
   dbName: getRequiredEnv("DB_NAME"),
   clientUrl: getHttpOrigin("CLIENT_URL"),
   betterAuthUrl: getHttpOrigin("BETTER_AUTH_URL"),
+  betterAuthJwksUrl: getOptionalHttpUrl(
+    "BETTER_AUTH_JWKS_URL",
+    `${getHttpOrigin("BETTER_AUTH_URL")}/api/auth/jwks`,
+  ),
   betterAuthSecret,
   googleClientId: process.env.GOOGLE_CLIENT_ID?.trim() || "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || "",

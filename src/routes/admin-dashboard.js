@@ -2,25 +2,22 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/collections.js";
 import { getDB } from "../config/db.js";
+import {
+  aggregateBookingDistribution,
+  aggregateBookingsPerManager,
+  aggregateCompletedAwaitingPayment,
+  aggregateMonthlyRevenue,
+  aggregatePaymentSummary,
+  aggregatePlatformStats,
+  aggregatePopularPackages,
+} from "../lib/analytics-pipelines.js";
 import { getAdminSession } from "./admin-auth.js";
 
 const router = express.Router();
-const BOOKING_STATUSES = ["pending", "confirmed", "rejected", "completed", "cancelled"];
 const PAYMENT_STATUS_PRIORITY = { paid: 5, refunded: 4, pending: 3, failed: 2, unpaid: 1 };
 
 function toPlainId(value) {
   return value?.toString?.() ?? value;
-}
-
-function toAmount(value) {
-  const amount = Number(value);
-  return Number.isFinite(amount) ? amount : 0;
-}
-
-function toDate(value) {
-  if (!value) return null;
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 function uniqueIdentifiers(values) {
@@ -51,8 +48,8 @@ function buildPaymentStatusMap(payments) {
   return statusMap;
 }
 
-async function getUserMap(bookings) {
-  const ids = uniqueIdentifiers(bookings.flatMap((booking) => [booking.customerId, booking.managerId]));
+async function getUserMap(rawIds) {
+  const ids = uniqueIdentifiers(rawIds);
   if (!ids.length) return new Map();
 
   const users = await getDB().collection("user").find(
@@ -63,8 +60,8 @@ async function getUserMap(bookings) {
   return new Map(users.flatMap((user) => [user.id, user._id].filter(Boolean).map((id) => [toPlainId(id), user])));
 }
 
-async function getManagerProfileMap(bookings) {
-  const ids = uniqueIdentifiers(bookings.map((booking) => booking.managerId));
+async function getManagerProfileMap(rawIds) {
+  const ids = uniqueIdentifiers(rawIds);
   if (!ids.length) return new Map();
 
   const profiles = await getCollection("managerProfiles").find(
@@ -93,41 +90,6 @@ function serializeRecentBooking(booking, userMap, managerProfileMap, paymentStat
   };
 }
 
-function buildBookingDistribution(bookings) {
-  const counts = new Map(BOOKING_STATUSES.map((status) => [status, 0]));
-
-  for (const booking of bookings) {
-    const status = booking.bookingStatus || "pending";
-    const normalizedStatus = ["preparation", "in_progress"].includes(status) ? "confirmed" : status;
-    if (counts.has(normalizedStatus)) counts.set(normalizedStatus, counts.get(normalizedStatus) + 1);
-  }
-
-  return BOOKING_STATUSES.map((status) => ({ status, count: counts.get(status) || 0 }));
-}
-
-function buildMonthlyRevenue(payments, now = new Date()) {
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
-  const months = Array.from({ length: 6 }, (_, index) => {
-    const date = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + index, 1));
-    return {
-      key: `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`,
-      month: date.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" }),
-      amount: 0,
-    };
-  });
-  const monthMap = new Map(months.map((month) => [month.key, month]));
-
-  for (const payment of payments) {
-    const paymentDate = toDate(payment.paidAt || payment.paymentDate || payment.createdAt);
-    if (!paymentDate || paymentDate < start) continue;
-    const key = `${paymentDate.getUTCFullYear()}-${String(paymentDate.getUTCMonth() + 1).padStart(2, "0")}`;
-    const month = monthMap.get(key);
-    if (month) month.amount += toAmount(payment.amount ?? payment.totalAmount);
-  }
-
-  return months;
-}
-
 router.get("/dashboard", async (req, res, next) => {
   try {
     const session = await getAdminSession(req);
@@ -151,32 +113,50 @@ router.get("/dashboard", async (req, res, next) => {
       createdAt: 1,
     };
 
-    const [customerCount, managerCount, packageCount, bookingCount, completedEventCount, allBookings, paidPayments, recentBookings, popularPackages] = await Promise.all([
-      usersCollection.countDocuments({ role: "customer" }),
-      usersCollection.countDocuments({ role: "manager" }),
-      packagesCollection.countDocuments({ isActive: { $ne: false } }),
-      bookingsCollection.countDocuments({}),
-      bookingsCollection.countDocuments({ bookingStatus: "completed" }),
-      bookingsCollection.find({}, { projection: { bookingStatus: 1 } }).toArray(),
-      paymentsCollection.find({ status: "paid" }, { projection: { amount: 1, totalAmount: 1, paidAt: 1, paymentDate: 1, createdAt: 1 } }).toArray(),
+    const [
+      platformStats,
+      bookingStatusDistribution,
+      paymentSummary,
+      monthlyRevenue,
+      popularPackages,
+      bookingsPerManagerRows,
+      awaitingPayment,
+      recentBookings,
+    ] = await Promise.all([
+      aggregatePlatformStats({ usersCollection, packagesCollection, bookingsCollection }),
+      aggregateBookingDistribution(bookingsCollection),
+      aggregatePaymentSummary(paymentsCollection),
+      aggregateMonthlyRevenue(paymentsCollection),
+      aggregatePopularPackages(bookingsCollection, 5),
+      aggregateBookingsPerManager(bookingsCollection),
+      aggregateCompletedAwaitingPayment(bookingsCollection, {}, { limit: 10 }),
       bookingsCollection.find({}, { projection: bookingProjection }).sort({ createdAt: -1, _id: -1 }).limit(5).toArray(),
-      bookingsCollection.aggregate([
-        { $project: { packageName: { $ifNull: ["$packageSnapshot.name", "$packageName"] }, category: { $ifNull: ["$packageSnapshot.category", "$packageCategory"] } } },
-        { $match: { packageName: { $nin: [null, ""] } } },
-        { $group: { _id: "$packageName", category: { $first: "$category" }, count: { $sum: 1 } } },
-        { $sort: { count: -1, _id: 1 } },
-        { $limit: 5 },
-      ]).toArray(),
     ]);
 
-    const userMap = await getUserMap(recentBookings);
-    const managerProfileMap = await getManagerProfileMap(recentBookings);
+    const referencedUserIds = [
+      ...recentBookings.flatMap((booking) => [booking.customerId, booking.managerId]),
+      ...bookingsPerManagerRows.map((row) => row._id),
+      ...awaitingPayment.bookings.flatMap((booking) => [booking.customerId, booking.managerId]),
+    ];
+    const referencedManagerIds = [
+      ...recentBookings.map((booking) => booking.managerId),
+      ...bookingsPerManagerRows.map((row) => row._id),
+      ...awaitingPayment.bookings.map((booking) => booking.managerId),
+    ];
+
+    const [userMap, managerProfileMap] = await Promise.all([
+      getUserMap(referencedUserIds),
+      getManagerProfileMap(referencedManagerIds),
+    ]);
+
     const recentBookingIds = recentBookings.map((booking) => booking._id).filter(Boolean);
     const paymentDocuments = recentBookingIds.length
-      ? await paymentsCollection.find({ bookingId: { $in: uniqueIdentifiers(recentBookingIds) } }, { projection: { bookingId: 1, status: 1 } }).toArray()
+      ? await paymentsCollection.find(
+        { bookingId: { $in: uniqueIdentifiers(recentBookingIds) } },
+        { projection: { bookingId: 1, status: 1 } },
+      ).toArray()
       : [];
     const paymentStatusMap = buildPaymentStatusMap(paymentDocuments);
-    const totalRevenueReceived = paidPayments.reduce((total, payment) => total + toAmount(payment.amount ?? payment.totalAmount), 0);
 
     return res.status(200).json({
       data: {
@@ -187,20 +167,53 @@ router.get("/dashboard", async (req, res, next) => {
           role: "admin",
         },
         stats: {
-          registeredCustomers: customerCount,
-          cateringManagers: managerCount,
-          cateringPackages: packageCount,
-          totalBookings: bookingCount,
-          completedEvents: completedEventCount,
-          totalRevenueReceived,
+          registeredCustomers: platformStats.registeredCustomers,
+          cateringManagers: platformStats.cateringManagers,
+          cateringPackages: platformStats.cateringPackages,
+          totalBookings: platformStats.totalBookings,
+          completedEvents: platformStats.completedEvents,
+          totalRevenueReceived: paymentSummary.totalRevenueReceived,
+          awaitingPaymentCount: awaitingPayment.count,
+          awaitingPaymentAmount: awaitingPayment.totalAmount,
         },
-        bookingStatusDistribution: buildBookingDistribution(allBookings),
-        monthlyRevenue: buildMonthlyRevenue(paidPayments),
+        bookingStatusDistribution,
+        monthlyRevenue,
         popularPackages: popularPackages.map((packageDocument) => ({
           name: packageDocument._id,
           category: packageDocument.category || "Catering",
           count: packageDocument.count,
         })),
+        bookingsPerManager: bookingsPerManagerRows.map((row) => {
+          const manager = userMap.get(toPlainId(row._id));
+          const profile = managerProfileMap.get(toPlainId(row._id));
+          return {
+            managerId: toPlainId(row._id),
+            name: manager?.name || "Catering manager",
+            businessName: profile?.businessName || profile?.companyName || "Business profile pending",
+            totalBookings: row.totalBookings,
+            confirmedBookings: row.confirmedBookings,
+            completedEvents: row.completedEvents,
+          };
+        }),
+        awaitingPayment: {
+          count: awaitingPayment.count,
+          totalAmount: awaitingPayment.totalAmount,
+          bookings: awaitingPayment.bookings.map((booking) => {
+            const customer = userMap.get(toPlainId(booking.customerId));
+            const manager = userMap.get(toPlainId(booking.managerId));
+            const profile = managerProfileMap.get(toPlainId(booking.managerId));
+            return {
+              _id: toPlainId(booking._id),
+              bookingNumber: booking.bookingNumber || toPlainId(booking._id),
+              customerName: customer?.name || booking.customerName || "Customer",
+              managerName: profile?.businessName || profile?.companyName || manager?.name || booking.managerName || "Catering manager",
+              packageName: booking.packageSnapshot?.name || booking.packageName || "Catering package",
+              eventDate: booking.eventDate || null,
+              totalAmount: Number(booking.totalAmount) || 0,
+              paymentStatus: booking.effectivePaymentStatus || booking.paymentStatus || "unpaid",
+            };
+          }),
+        },
         recentActivity: recentBookings.map((booking) => serializeRecentBooking(booking, userMap, managerProfileMap, paymentStatusMap)),
       },
     });

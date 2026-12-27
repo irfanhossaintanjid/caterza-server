@@ -1,7 +1,7 @@
 import express from "express";
 import { ObjectId } from "mongodb";
-import { getAuth } from "../config/auth.js";
 import { getCollection } from "../config/collections.js";
+import { getTrustedSession } from "../middleware/auth.js";
 
 const router = express.Router();
 
@@ -22,7 +22,7 @@ function bookingIdentifiers(value) {
 }
 
 async function getCustomerSession(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
+  const session = getTrustedSession(req);
 
   if (!session?.user) {
     throw createReviewError(401, "You must be signed in to view your reviews.");

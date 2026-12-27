@@ -1,16 +1,13 @@
 import { env } from "./src/config/env.js";
-import { closeDB, connectDB } from "./src/config/db.js";
-import { initializeAuth } from "./src/config/auth.js";
-import { initializeIndexes } from "./src/config/indexes.js";
+import { closeDB } from "./src/config/db.js";
+import { ensureServerReady } from "./src/middleware/databaseMiddleware.js";
 import app from "./src/app.js";
 
 let httpServer;
 let isShuttingDown = false;
 
 async function startServer() {
-  await connectDB();
-  initializeAuth();
-  await initializeIndexes();
+  await ensureServerReady();
 
   httpServer = app.listen(env.port);
 
@@ -54,19 +51,23 @@ async function shutdown(signal) {
   process.exitCode = 0;
 }
 
-process.once("SIGINT", () => void shutdown("SIGINT"));
-process.once("SIGTERM", () => void shutdown("SIGTERM"));
-
-try {
-  await startServer();
-} catch (error) {
-  console.error("Failed to start Caterza API:", error);
+if (env.nodeEnv !== "production" && !process.env.VERCEL) {
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
   try {
-    await closeDB();
-  } catch (shutdownError) {
-    console.error("Failed to close MongoDB after startup error:", shutdownError);
-  }
+    await startServer();
+  } catch (error) {
+    console.error("Failed to start Caterza API:", error);
 
-  process.exitCode = 1;
+    try {
+      await closeDB();
+    } catch (shutdownError) {
+      console.error("Failed to close MongoDB after startup error:", shutdownError);
+    }
+
+    process.exitCode = 1;
+  }
 }
+
+export default app;

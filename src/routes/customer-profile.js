@@ -1,5 +1,6 @@
 import express from "express";
-import { getAuth } from "../config/auth.js";
+import { getCollection } from "../config/collections.js";
+import { getTrustedSession, userIdentityQuery } from "../middleware/auth.js";
 
 const router = express.Router();
 const MAX_NAME_LENGTH = 100;
@@ -15,13 +16,7 @@ function createProfileError(statusCode, message) {
 }
 
 async function getSignedInUser(req) {
-  const session = await getAuth().api.getSession({ headers: req.headers });
-
-  if (!session?.user) {
-    throw createProfileError(401, "You must be signed in to view your profile.");
-  }
-
-  return session.user;
+  return getTrustedSession(req).user;
 }
 
 function serializeProfile(user) {
@@ -115,13 +110,15 @@ router.patch("/profile", async (req, res, next) => {
       if (updateData[key] === undefined) delete updateData[key];
     });
 
-    await getAuth().api.updateUser({
-      headers: req.headers,
-      body: updateData,
-    });
+    const result = await getCollection("user").updateOne(
+      userIdentityQuery(currentUser.id),
+      { $set: { ...updateData, updatedAt: new Date() } },
+    );
+    if (!result.matchedCount) {
+      throw createProfileError(404, "Your account could not be found.");
+    }
 
-    const refreshedSession = await getAuth().api.getSession({ headers: req.headers });
-    const updatedUser = refreshedSession?.user || { ...currentUser, ...updateData };
+    const updatedUser = { ...currentUser, ...updateData };
     return res.status(200).json({ message: "Profile updated successfully.", data: serializeProfile(updatedUser) });
   } catch (error) {
     return next(error);

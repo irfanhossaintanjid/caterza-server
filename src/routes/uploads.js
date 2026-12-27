@@ -2,7 +2,7 @@ import express from "express";
 import multer from "multer";
 import path from "node:path";
 import { env } from "../config/env.js";
-import { getAuth } from "../config/auth.js";
+import { requireManager } from "../middleware/auth.js";
 
 const router = express.Router();
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
@@ -121,19 +121,6 @@ router.post("/profile-image", imageUploadRateLimit, runMultipartUpload, async (r
     return next(error);
   }
 });
-
-async function requireManager(req, res, next) {
-  try {
-    const session = await getAuth().api.getSession({ headers: req.headers });
-    if (!session?.user) return res.status(401).json({ message: "You must be signed in to upload a package image." });
-    if ((session.user.role || "customer").toLowerCase() !== "manager") {
-      return res.status(403).json({ message: "Only manager accounts can upload package images." });
-    }
-    return next();
-  } catch (error) {
-    return next(error);
-  }
-}
 
 router.post("/package-image", imageUploadRateLimit, requireManager, runMultipartUpload, async (req, res, next) => {
   try {
