@@ -40,3 +40,5 @@ desktop.ini
 *.temp
 .vercel
 .env*
+!.env.example
+!.env.vercel.server.example

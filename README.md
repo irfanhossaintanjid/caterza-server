@@ -123,7 +123,7 @@ src/
 - npm
 - A MongoDB database (MongoDB Atlas or local MongoDB)
 - Optional: Google OAuth credentials (Google Cloud Console)
-- Optional: Stripe account (test or live keys) and Stripe webhook secret
+- Stripe account (test or live keys) and webhook secret for Checkout/payment verification
 - Optional: ImgBB API key for image uploads
 
 ### 1. Install dependencies
@@ -144,20 +144,26 @@ cp .env.example .env
 
 | Variable | Required | Description | Local example | Production example |
 | --- | --- | --- | --- | --- |
-| `PORT` | No | Local server port (Vercel ignores it) | `8000` | `8000` |
-| `NODE_ENV` | No | Runtime mode; use `production` on Vercel | `development` | `production` |
+| `PORT` | No | Local server port; not needed by the Vercel serverless function | `8000` | not set |
+| `NODE_ENV` | No | Runtime mode; Vercel sets this automatically | `development` | not set |
 | `MONGODB_URI` | Yes | MongoDB connection string | `mongodb+srv://...` | same |
 | `DB_NAME` | Yes | Database name | `caterza` | `caterza` |
 | `CLIENT_URL` | Yes | Frontend origin allowed by CORS, Better Auth, and Stripe redirects (no trailing slash) | `http://localhost:3000` | `https://caterza-client.vercel.app` |
 | `BETTER_AUTH_URL` | Yes | Public origin of this API server used for Better Auth callbacks/JWT issuer/audience | `http://localhost:8000` | `https://caterza-server.vercel.app` |
-| `BETTER_AUTH_JWKS_URL` | No | Optional explicit JWKS URL; defaults to `${BETTER_AUTH_URL}/api/auth/jwks` | not set | not set |
+| `BETTER_AUTH_JWKS_URL` | No | Optional explicit JWKS URL; defaults to `${BETTER_AUTH_URL}/api/auth/jwks` | not set | `https://caterza-server.vercel.app/api/auth/jwks` |
 | `BETTER_AUTH_SECRET` | Yes | Strong random secret shared by Better Auth/JWT signing | generated secret | generated secret |
 | `GOOGLE_CLIENT_ID` | Optional | Google OAuth client ID | from Google Cloud | same |
 | `GOOGLE_CLIENT_SECRET` | Optional | Google OAuth client secret | from Google Cloud | same |
 | `IMGBB_API_KEY` | Optional | ImgBB API key for image uploads | from ImgBB | same |
-| `STRIPE_SECRET_KEY` | Optional | Stripe secret API key (test or live) | `sk_test_...` | `sk_test_...` or `sk_live_...` |
-| `STRIPE_WEBHOOK_SECRET` | Required for webhooks | Signing secret of the Stripe webhook endpoint (`whsec_...`) | from Stripe CLI/webhook | from Stripe Dashboard webhook |
+| `CLOUDFLARE_ACCOUNT_ID` | Required for chatbot | Cloudflare account ID | from Cloudflare | same |
+| `CLOUDFLARE_API_TOKEN` | Required for chatbot | Workers AI API token; keep server-side | from Cloudflare | same |
+| `CLOUDFLARE_AI_MODEL` | No | Workers AI model; defaults to `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | same | same |
+| `CHATBOT_REQUIRE_AUTH` | No | Require a signed-in user for chat | `false` | `true` |
+| `STRIPE_SECRET_KEY` | Required for Stripe Checkout | Stripe secret API key (test or live) | `sk_test_...` | matching test/live key |
+| `STRIPE_WEBHOOK_SECRET` | Required for webhooks | Signing secret for the configured webhook endpoint | from Stripe CLI/webhook | from the Vercel webhook endpoint |
 | `STRIPE_CURRENCY` | No | ISO currency code for Checkout; defaults to `bdt` | `bdt` | `bdt` |
+| `RESEND_API_KEY` | Optional | Enables booking/payment email notifications | not configured | omit until Resend is configured |
+| `EMAIL_FROM` | Optional | Verified sender used by Resend | default sender | set only with a valid Resend sender |
 
 > **Never commit `.env` or any real secret.** `.env` files are gitignored and excluded from Vercel CLI uploads via `.vercelignore`.
 
@@ -196,8 +202,8 @@ If you use a different local port or a preview deployment, add the matching `...
    - `checkout.session.async_payment_failed`
    - `charge.refunded`
 
-3. Copy the endpoint's signing secret into `STRIPE_WEBHOOK_SECRET` locally and in Vercel.
-4. Keep `STRIPE_SECRET_KEY` and `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` in the same Stripe mode (test or live). The client uses Stripe-hosted Checkout, so only the server secret is required for payments.
+3. Copy that endpoint's signing secret into Vercel's `STRIPE_WEBHOOK_SECRET`. A local Stripe CLI signing secret is not interchangeable with the Vercel endpoint's secret.
+4. Use a matching test or live `STRIPE_SECRET_KEY` and webhook endpoint. The client uses Stripe-hosted Checkout and does not need a publishable key.
 
 ### 5. Run locally
 
@@ -238,22 +244,28 @@ All public sign-ups are forced to the `customer` role. To create the initial adm
 
 The API is deployed as the Vercel project **caterza-server** using `vercel.json` (`@vercel/node` building `server.js`).
 
-Set the following **Production** environment variables in Vercel:
+Use `.env.vercel.server.example` as the copy-ready **Production** variable list. Replace every placeholder locally before importing; copy secrets from the ignored server `.env`, except `STRIPE_WEBHOOK_SECRET`, which must come from the Stripe webhook endpoint configured for the Vercel URL. Do not add these fixed Production URLs to Preview unless the Preview domain is also configured as a trusted client origin.
+
+Vercel manages `NODE_ENV`; `PORT` is local-only and is unnecessary for its serverless function. The Production variables are:
 
 | Variable | Production value |
 | --- | --- |
-| `NODE_ENV` | `production` (Vercel also sets this automatically; do not override with `development`) |
 | `MONGODB_URI` | MongoDB Atlas connection string |
 | `DB_NAME` | `caterza` |
 | `CLIENT_URL` | `https://caterza-client.vercel.app` |
 | `BETTER_AUTH_URL` | `https://caterza-server.vercel.app` |
+| `BETTER_AUTH_JWKS_URL` | `https://caterza-server.vercel.app/api/auth/jwks` |
 | `BETTER_AUTH_SECRET` | strong random secret |
+| `CHATBOT_REQUIRE_AUTH` | `true` |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth credentials |
 | `IMGBB_API_KEY` | ImgBB API key |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | Cloudflare Workers AI credentials |
+| `CLOUDFLARE_AI_MODEL` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` |
 | `STRIPE_SECRET_KEY` | Stripe secret key (test or live) |
-| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret (`whsec_...`) |
-| `STRIPE_CURRENCY` | `bdt` (optional, default is `bdt`) |
-| `PORT` | `8000` (optional; serverless ignores it) |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret for the Vercel webhook endpoint |
+| `STRIPE_CURRENCY` | `bdt` |
+
+`RESEND_API_KEY` and `EMAIL_FROM` are intentionally omitted until Resend is configured; without them, email notifications are disabled.
 
 > **Important:** `BETTER_AUTH_URL` must be the **server** URL (`https://caterza-server.vercel.app`), not the client URL. It controls the Better Auth base URL, OAuth callback URL, and JWT issuer/audience.
 
