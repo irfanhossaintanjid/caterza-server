@@ -219,8 +219,6 @@ router.get("/bookings", async (req, res, next) => {
     const paymentsCollection = getCollection("payments");
     const { page, limit } = paginationQuery(req.query);
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
-    const bookingNumber = typeof req.query.bookingNumber === "string" ? req.query.bookingNumber.trim() : "";
-    const customerSearch = typeof req.query.customerSearch === "string" ? req.query.customerSearch.trim() : "";
     const managerId = typeof req.query.manager === "string" ? req.query.manager.trim() : "all";
     const bookingStatus = typeof req.query.bookingStatus === "string" ? req.query.bookingStatus.trim() : "all";
     const paymentStatus = typeof req.query.paymentStatus === "string" ? req.query.paymentStatus.trim() : "all";
@@ -245,16 +243,14 @@ router.get("/bookings", async (req, res, next) => {
 
     if (search) {
       const expression = new RegExp(escapeRegex(search), "i");
-      const matchingUsers = await getDB().collection("user").find({ $or: [{ name: expression }, { email: expression }] }, { projection: { id: 1, _id: 1 } }).toArray();
-      const peopleIds = matchingUsers.flatMap((user) => [user.id, user._id].filter(Boolean));
-      conditions.push({ $or: [{ bookingNumber: expression }, { packageName: expression }, { "packageSnapshot.name": expression }, { customerName: expression }, { customerEmail: expression }, ...(peopleIds.length ? [{ customerId: { $in: peopleIds } }, { managerId: { $in: peopleIds } }] : [])] });
-    }
-    if (bookingNumber) conditions.push({ bookingNumber: new RegExp(escapeRegex(bookingNumber), "i") });
-    if (customerSearch) {
-      const expression = new RegExp(escapeRegex(customerSearch), "i");
-      const matchingCustomers = await getDB().collection("user").find({ $or: [{ name: expression }, { email: expression }] }, { projection: { id: 1, _id: 1 } }).toArray();
+      const matchingCustomers = await getDB().collection("user").find({ name: expression }, { projection: { id: 1, _id: 1 } }).toArray();
       const customerIds = matchingCustomers.flatMap((customer) => [customer.id, customer._id].filter(Boolean));
-      conditions.push({ $or: [{ customerName: expression }, { customerEmail: expression }, ...(customerIds.length ? [{ customerId: { $in: customerIds } }] : [])] });
+      conditions.push({ $or: [
+        { bookingNumber: expression },
+        { customerName: expression },
+        { "customer.name": expression },
+        ...(customerIds.length ? [{ customerId: { $in: customerIds } }] : []),
+      ] });
     }
 
     const filter = conditions.length === 0 ? {} : conditions.length === 1 ? conditions[0] : { $and: conditions };
