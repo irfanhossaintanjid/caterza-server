@@ -30,8 +30,21 @@ const app = express();
 
 app.set("trust proxy", 1);
 
+const allowedClientOrigins = new Set([env.clientUrl]);
+
+if (env.nodeEnv !== "production") {
+  allowedClientOrigins.add("http://localhost:3000");
+  allowedClientOrigins.add("http://127.0.0.1:3000");
+}
+
 app.use(cors({
-  origin: env.clientUrl,
+  origin(origin, callback) {
+    if (!origin || allowedClientOrigins.has(origin)) {
+      return callback(null, true);
+    }
+
+    return callback(new Error("Origin is not allowed by Caterza CORS policy."));
+  },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"],

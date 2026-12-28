@@ -16,12 +16,17 @@ export function initializeAuth() {
   const isHttps = env.betterAuthUrl.startsWith("https://");
   const isCrossOrigin = env.clientUrl !== env.betterAuthUrl;
   const useCrossOriginCookies = isHttps && (env.nodeEnv === "production" || isCrossOrigin);
+  const trustedOrigins = [env.clientUrl];
+
+  if (env.nodeEnv !== "production") {
+    trustedOrigins.push("http://localhost:3000", "http://127.0.0.1:3000");
+  }
 
   auth = betterAuth({
     database: mongodbAdapter(getDB(), { transaction: false }),
     baseURL: env.betterAuthUrl,
     secret: env.betterAuthSecret,
-    trustedOrigins: [env.clientUrl],
+    trustedOrigins,
     advanced: {
       useSecureCookies: isHttps,
       defaultCookieAttributes: {
